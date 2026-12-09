@@ -180,11 +180,13 @@ struct Fetched {
 fn candidates(table: &PeerTable, iroh: Option<&crate::p2p_iroh::IrohNode>, need_height: u64) -> Vec<Source> {
     let mut out: Vec<Source> = Vec::new();
     if let Some(node) = iroh {
-        let mut peers: Vec<_> = node.peers.snapshot().into_iter().filter(|p| p.height >= need_height && p.failures < 3).collect();
-        peers.sort_by_key(|p| p.latency_ms.unwrap_or(u64::MAX));
+        // light peers only when they still hold the range start
+        let from = need_height.saturating_sub(super::MAX_BLOCKS_PER_REQUEST as u64);
+        let mut peers: Vec<_> = node.peers.snapshot().into_iter().filter(|p| p.height >= need_height && p.failures < 3 && p.has_history_from(from)).collect();
+        peers.sort_by_key(|p| (p.pruned_below > 0, p.latency_ms.unwrap_or(u64::MAX)));
         out.extend(peers.into_iter().map(|p| Source::Iroh(p.id)));
     }
-    out.extend(table.best_for_blocks(8).into_iter().map(Source::Legacy));
+    out.extend(table.best_for_blocks_from(8, need_height.saturating_sub(super::MAX_BLOCKS_PER_REQUEST as u64)).into_iter().map(Source::Legacy));
     out
 }
 

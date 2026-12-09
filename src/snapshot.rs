@@ -426,6 +426,7 @@ pub async fn download_latest(base_url: &str, out_dir: &Path, pb: &ProgressBar) -
 pub fn dump(storage: &Storage, out: &Path, end: Option<u64>, progress: Option<&ProgressBar>) -> Result<PathBuf> {
     use flate2::write::GzEncoder;
     use std::io::Write;
+    storage.require_full_history("snapshot dump")?;
     let tip = storage.get_last_height()?;
     let end = end.unwrap_or(tip).min(tip);
     if end == 0 {

@@ -75,6 +75,7 @@ async fn legacy_server_serves_blocks_and_accepts_post_block() {
     let api = config.plugins.get(sth_core::p2p_legacy::CORE_API_PLUGIN).expect("plugins map must not be empty (protobuf drops it → schema `required: plugins` fails)");
     assert_eq!((api.port, api.enabled), (4003, true));
     assert!(config.plugins.contains_key(sth_core::p2p_legacy::CORE_PQ_PLUGIN), "PQ marker plugin lets PQ Nodes recognise each other");
+    assert!(!config.plugins.contains_key(sth_core::p2p_legacy::CORE_LIGHT_PLUGIN), "a full node never sends the light marker");
     let peers = peer.get_peers().await.unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].ip, "10.0.0.1");

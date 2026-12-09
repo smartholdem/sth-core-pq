@@ -17,7 +17,7 @@ pub use follow::{catch_up, run as run_follow, P2pOptions};
 pub use health::{acceptance_check, AcceptanceReport, PeerStats, PeerTable};
 pub use proto::*;
 pub use relay::broadcast;
-pub use server::{LegacyServer, CORE_API_PLUGIN, CORE_PQ_PLUGIN};
+pub use server::{LegacyServer, CORE_API_PLUGIN, CORE_LIGHT_PLUGIN, CORE_PQ_PLUGIN};
 pub use relay::relay_coverage;
 
 use std::time::Duration;

@@ -62,7 +62,7 @@ pub fn check_sobj_format(tx: &Transaction, ms: &crate::config::Milestone) -> Res
     if tx.amount != 0 {
         return Err("SmartObject: amount must be 0".into());
     }
-    let fee = crate::models::sobj::static_fee(e.action).ok_or_else(|| format!("SmartObject: unknown action {}", e.action))? + tx.pq_surcharge(ms.pq.fee_per_byte);
+    let fee = ms.sobj_fee(e.type_, e.action).ok_or_else(|| format!("SmartObject: unknown action {}", e.action))? + tx.pq_surcharge(ms.pq.fee_per_byte);
     if tx.fee != fee {
         return Err(format!("StaticFeeMismatchError: sObject fee must be exactly {fee}"));
     }

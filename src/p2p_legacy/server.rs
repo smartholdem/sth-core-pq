@@ -38,6 +38,8 @@ pub const CORE_API_PLUGIN: &str = "@arkecosystem/core-api";
 const MAX_POST_TRANSACTIONS: usize = 40;
 /// Marker plugin: lets PQ Nodes recognise each other in `getStatus` (legacy ignores unknown plugin keys).
 pub const CORE_PQ_PLUGIN: &str = "@smartholdem/core-pq";
+/// Marker plugin of a light PQ Node (0.29+, `storage.light`): its old blocks are pruned, sync history elsewhere.
+pub const CORE_LIGHT_PLUGIN: &str = "@smartholdem/core-light";
 
 fn non_empty(v: &str, fallback: &str) -> String {
     if v.trim().is_empty() { fallback.to_string() } else { v.to_string() }
@@ -173,10 +175,16 @@ impl LegacyServer {
                     token: Some(StatusToken { name: clip(&non_empty(&net.token, &net.symbol), 8), symbol: clip(&non_empty(&net.symbol, &net.token), 4) }),
                     version: net.pubkey_hash as u32,
                 }),
-                plugins: std::collections::HashMap::from([
-                    (CORE_API_PLUGIN.to_string(), StatusPlugin { port: u32::from(self.api_port), enabled: self.api_enabled, estimate_total_count: false }),
-                    (CORE_PQ_PLUGIN.to_string(), StatusPlugin { port: u32::from(self.api_port), enabled: true, estimate_total_count: false }),
-                ]),
+                plugins: {
+                    let mut p = std::collections::HashMap::from([
+                        (CORE_API_PLUGIN.to_string(), StatusPlugin { port: u32::from(self.api_port), enabled: self.api_enabled, estimate_total_count: false }),
+                        (CORE_PQ_PLUGIN.to_string(), StatusPlugin { port: u32::from(self.api_port), enabled: true, estimate_total_count: false }),
+                    ]);
+                    if self.storage.node_type() == "light" {
+                        p.insert(CORE_LIGHT_PLUGIN.to_string(), StatusPlugin { port: u32::from(self.api_port), enabled: true, estimate_total_count: false });
+                    }
+                    p
+                },
             }),
         };
         Ok(resp.encode_to_vec())

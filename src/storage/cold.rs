@@ -39,9 +39,9 @@ const CONVERT_BATCH: u64 = 32 * CHUNK_BLOCKS as u64;
 const ZSTD_LEVEL: i32 = 15;
 /// Records moved since the last rebuild after which the main database is rebuilt at the next start (frees sled's page table).
 const REBUILD_THRESHOLD: u64 = 100_000;
-const FORMAT: u32 = 2;
-const DAT: &str = "blocks.zst";
-const IDX: &str = "blocks.zix";
+pub(super) const FORMAT: u32 = 2;
+pub(super) const DAT: &str = "blocks.zst";
+pub(super) const IDX: &str = "blocks.zix";
 const V1_DAT: &str = "blocks.dat";
 const V1_IDX: &str = "blocks.idx";
 pub(super) const TXS: &str = "txs.dat";
@@ -61,13 +61,19 @@ pub struct ColdOptions {
     pub path: Option<PathBuf>,
     /// Records moved since the last rebuild after which the main database is rebuilt at the next start.
     pub rebuild_after: u64,
+    /// Light node (`storage.light`): newest blocks kept, everything deeper is deleted with its transaction index.
+    /// 0 = full history (default).
+    pub light_keep: u64,
 }
 
 impl Default for ColdOptions {
     fn default() -> Self {
-        Self { enabled: true, path: None, rebuild_after: REBUILD_THRESHOLD }
+        Self { enabled: true, path: None, rebuild_after: REBUILD_THRESHOLD, light_keep: 0 }
     }
 }
+
+/// Light node: blocks deleted per prune at least (one rewrite of the kept part per step).
+const LIGHT_PRUNE_STEP: u64 = 50_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct SegMeta {
@@ -82,6 +88,12 @@ pub(super) struct TxManifest {
     pub count: u64,
     pub id_segs: Vec<SegMeta>,
     pub wt_segs: Vec<SegMeta>,
+    /// Light node: ordinal of the first record in the transaction file (records below it were pruned).
+    #[serde(default)]
+    pub base: u64,
+    /// Light node: name of the transaction file after a prune; empty = `txs.dat`.
+    #[serde(default)]
+    pub dat_file: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -102,11 +114,28 @@ pub(super) struct Manifest {
     pub chunks: u64,
     #[serde(default)]
     pub tx: TxManifest,
+    /// Light node: names of the block files after a prune; empty = `blocks.zst` / `blocks.zix`.
+    #[serde(default)]
+    pub dat_file: String,
+    #[serde(default)]
+    pub idx_file: String,
+    /// Light node: first height still stored after a prune (0 = full history, nothing was ever pruned).
+    #[serde(default)]
+    pub pruned_below: u64,
 }
 
 impl Manifest {
     fn count(&self) -> u64 {
         if self.last == 0 { 0 } else { self.last - self.first + 1 }
+    }
+    pub(super) fn dat_name(&self) -> &str {
+        if self.dat_file.is_empty() { DAT } else { &self.dat_file }
+    }
+    pub(super) fn idx_name(&self) -> &str {
+        if self.idx_file.is_empty() { IDX } else { &self.idx_file }
+    }
+    pub(super) fn txs_name(&self) -> &str {
+        if self.tx.dat_file.is_empty() { TXS } else { &self.tx.dat_file }
     }
 }
 
@@ -130,18 +159,18 @@ pub(super) struct SegScan<const R: usize> {
 
 pub(super) struct Cold {
     pub(super) dir: PathBuf,
-    dat: Mutex<File>,
-    idx: Mutex<File>,
-    state: RwLock<Manifest>,
+    pub(super) dat: Mutex<File>,
+    pub(super) idx: Mutex<File>,
+    pub(super) state: RwLock<Manifest>,
     /// (first height, offset in blocks.zst) per chunk.
-    chunks: RwLock<Vec<(u64, u64)>>,
+    pub(super) chunks: RwLock<Vec<(u64, u64)>>,
     /// Last unpacked chunk: consecutive heights cost one unpack.
-    cache: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
-    bids: SegSet<12>,
+    pub(super) cache: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
+    pub(super) bids: SegSet<12>,
     /// 0.26.0 files, only while their conversion has not succeeded: (blocks.dat, blocks.idx, id segments).
-    v1: Option<(Mutex<File>, Mutex<File>, SegSet<40>)>,
+    pub(super) v1: Option<(Mutex<File>, Mutex<File>, SegSet<40>)>,
     block_id: BlockIdFn,
-    blocks_enabled: bool,
+    pub(super) blocks_enabled: bool,
     pub(super) txs: Mutex<File>,
     pub(super) tx_ids: SegSet<12>,
     pub(super) tx_wt: SegSet<25>,
@@ -155,6 +184,9 @@ pub(super) struct Cold {
     pub(super) write_lock: Mutex<()>,
     keep_blocks: AtomicU64,
     batch: AtomicU64,
+    /// Light node: newest blocks kept (0 = full history) and the minimum prune step.
+    pub(super) light_keep: AtomicU64,
+    pub(super) light_step: AtomicU64,
     rebuild_after: u64,
     running: AtomicBool,
     last_error: Mutex<Option<String>>,
@@ -223,7 +255,7 @@ fn bid_rec(id: &[u8; 32], height: u64) -> Result<[u8; 12]> {
     Ok(rec)
 }
 
-fn write_synced(path: &Path, bytes: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>) -> Result<()> {
+pub(super) fn write_synced(path: &Path, bytes: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>) -> Result<()> {
     let tmp = path.with_extension("tmp");
     let mut w = BufWriter::new(File::create(&tmp).map_err(io)?);
     bytes(&mut w).map_err(io)?;
@@ -235,7 +267,7 @@ fn write_synced(path: &Path, bytes: impl FnOnce(&mut BufWriter<File>) -> std::io
 }
 
 /// Make a rename / file creation survive a power loss (directory entry on disk). No-op where directories cannot be opened.
-fn sync_dir(dir: &Path) {
+pub(super) fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
@@ -295,7 +327,7 @@ impl<const R: usize> SegSet<R> {
         self.segs.write().unwrap_or_else(|e| e.into_inner()).push(seg);
     }
 
-    fn read(seg: &Seg, i: u64, n: usize) -> Result<Vec<[u8; R]>> {
+    pub(super) fn read(seg: &Seg, i: u64, n: usize) -> Result<Vec<[u8; R]>> {
         let mut bytes = vec![0u8; n * R];
         read_at(&seg.file, i * R as u64, &mut bytes)?;
         Ok(bytes.chunks_exact(R).map(|c| c.try_into().expect("chunk of R bytes")).collect())
@@ -465,7 +497,7 @@ impl Cold {
         std::fs::create_dir_all(&dir).map_err(io)?;
         let rw = |name: &str| OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(name)).map_err(io);
         let missing = |what: &str| Error::Config(format!("cold block store {} is damaged: {what} — {} blocks were moved there; restore the directory or fix cold_blocks.path", dir.display(), m.count()));
-        let (dat, idx) = (rw(DAT)?, rw(IDX)?);
+        let (dat, idx) = (rw(m.dat_name())?, rw(m.idx_name())?);
         let (mut chunks, mut v1, mut bids_damaged) = (Vec::new(), None, false);
         let bids;
         if m.version >= FORMAT {
@@ -503,10 +535,11 @@ impl Cold {
             bids = SegSet::open(&dir, "bid2-", &[]).0;
         }
         sync_dir(&dir);
-        let txs = rw(TXS)?;
-        let mut tx_damaged = txs.metadata().map_err(io)?.len() < m.tx.count * TX_REC as u64;
+        let txs = rw(m.txs_name())?;
+        let tx_len = (m.tx.count - m.tx.base.min(m.tx.count)) * TX_REC as u64;
+        let mut tx_damaged = txs.metadata().map_err(io)?.len() < tx_len;
         if !tx_damaged {
-            txs.set_len(m.tx.count * TX_REC as u64).map_err(io)?;
+            txs.set_len(tx_len).map_err(io)?;
         }
         let (tx_ids, d1) = SegSet::open(&dir, "txi-", &m.tx.id_segs);
         let (tx_wt, d2) = SegSet::open(&dir, "txw-", &m.tx.wt_segs);
@@ -534,6 +567,8 @@ impl Cold {
             write_lock: Default::default(),
             keep_blocks: AtomicU64::new(UNDO_DEPTH + 100),
             batch: AtomicU64::new(COLD_BATCH_BLOCKS),
+            light_keep: AtomicU64::new(opts.light_keep),
+            light_step: AtomicU64::new(LIGHT_PRUNE_STEP),
             rebuild_after: opts.rebuild_after,
             running: AtomicBool::new(false),
             last_error: Default::default(),
@@ -553,6 +588,9 @@ impl Cold {
             cold.rebuild_segments(main)?;
         }
         cold.bids.sweep();
+        if cold.v1.is_none() {
+            cold.sweep_generations();
+        }
         if !cold.tx_damaged {
             cold.tx_ids.sweep();
             cold.tx_wt.sweep();
@@ -686,6 +724,10 @@ impl Cold {
         (m.first, m.last)
     }
 
+    pub(super) fn tx_base(&self) -> u64 {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).tx.base
+    }
+
     pub(super) fn tx_cursor(&self) -> (u64, u64) {
         let m = self.state.read().unwrap_or_else(|e| e.into_inner());
         (m.tx.height, m.tx.count)
@@ -721,14 +763,14 @@ impl Cold {
 
     /// Record of `height` from the chunk files, whatever the manifest says (read-back of a batch not yet committed).
     fn read_v2(&self, height: u64) -> Result<Option<Vec<u8>>> {
-        let (first, offset) = {
-            let chunks = self.chunks.read().unwrap_or_else(|e| e.into_inner());
-            match chunks.partition_point(|c| c.0 <= height).checked_sub(1) {
-                Some(i) => chunks[i],
-                None => return Ok(None),
-            }
+        // the list stays locked during the read: a light-node prune swaps the list and the file together
+        let chunks = self.chunks.read().unwrap_or_else(|e| e.into_inner());
+        let (first, offset) = match chunks.partition_point(|c| c.0 <= height).checked_sub(1) {
+            Some(i) => chunks[i],
+            None => return Ok(None),
         };
         let raw = self.chunk(offset)?;
+        drop(chunks);
         let mut pos = 0usize;
         for _ in first..height {
             if next_frame(&raw, &mut pos)?.is_none() {
@@ -749,7 +791,12 @@ impl Cold {
         };
         match legacy {
             Some(m) => self.read_v1(&m, height).map(Some),
-            None => self.read_v2(height)?.map(Some).ok_or_else(|| Error::NotFound(format!("cold block {height}: chunk is damaged"))),
+            None => match self.read_v2(height)? {
+                Some(v) => Ok(Some(v)),
+                // pruned by a light node between the range check and the read
+                None if height < self.range().0 => Ok(None),
+                None => Err(Error::NotFound(format!("cold block {height}: chunk is damaged"))),
+            },
         }
     }
 

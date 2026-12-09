@@ -1,6 +1,6 @@
 [package]
 name = "sth-core"
-version = "0.28.1"
+version = "0.29.2"
 edition = "2021"
 authors = ["TechnoL0g"]
 description = "SmartHoldem PQ Core (Post Quantum Blockchain)"

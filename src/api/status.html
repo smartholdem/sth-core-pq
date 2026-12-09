@@ -9,7 +9,7 @@ h2{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:var(--dim)
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--dim);font-weight:normal}.big{font-size:28px}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.dim{color:var(--dim)}
 </style></head><body>
-<header><h1>sth-core</h1><span id="height" class="big">…</span><span id="sync" class="dim"></span><span id="clock" class="dim"></span></header>
+<header><h1>sth-core</h1><span id="height" class="big">…</span><span id="sync" class="dim"></span><span id="ntype" class="dim"></span><span id="clock" class="dim"></span></header>
 <main>
 <section><h2>Forging</h2><div id="forging" class="dim">delegate module disabled</div></section>
 <section><h2>Peers</h2><div id="peersmeta" class="dim"></div><table id="peers"></table></section>
@@ -20,7 +20,8 @@ const $=id=>document.getElementById(id),fmt=n=>Number(n).toLocaleString('en-US')
 async function j(u){const r=await fetch(u);return r.json()}
 async function tick(){
  try{
-  const [bc,st,fg,pe,bl]=await Promise.all([j('/api/blockchain'),j('/api/node/syncing'),j('/api/node/forging'),j('/api/node/peers?limit=40'),j('/api/blocks?limit=12')]);
+  const [bc,st,fg,pe,bl,ns]=await Promise.all([j('/api/blockchain'),j('/api/node/syncing'),j('/api/node/forging'),j('/api/node/peers?limit=40'),j('/api/blocks?limit=12'),j('/api/node/status')]);
+  const lt=ns.data.light||{};$('ntype').textContent=ns.data.nodeType==='light'?`light node · keeps ${fmt(lt.keepBlocks)} blocks`+(lt.prunedBelow?` · history from ${fmt(lt.prunedBelow)}`:''):'full node';$('ntype').className=ns.data.nodeType==='light'?'warn':'ok';
   $('height').textContent=fmt(bc.data.block.height);
   $('sync').textContent=st.data.syncing?`syncing, ${fmt(st.data.blocks)} behind`:'100% in sync';$('sync').className=st.data.syncing?'warn':'ok';
   $('clock').textContent=new Date().toISOString().slice(11,19)+' UTC';
@@ -32,8 +33,8 @@ async function tick(){
    if(f.skipped.length)h+=`<table><tr><th>slot</th><th>delegate</th><th>skipped because</th></tr>${f.skipped.slice(-8).reverse().map(s=>`<tr><td>${s.slot}</td><td>${s.delegate}</td><td class="warn">${s.reason}</td></tr>`).join('')}</table>`;
    $('forging').innerHTML=h;$('forging').className='';
   }
-  const m=pe.meta;$('peersmeta').textContent=`legacy alive ${m.alive??0}/${m.known??0} · best ${fmt(m.bestHeight??0)}`+(m.irohEndpointId?` · iroh ${m.irohPeers} peers · id ${m.irohEndpointId.slice(0,10)}…`:'')+(m.gateways&&m.gateways.length?` · gateways ${m.gateways.join(', ')}`:'');
-  $('peers').innerHTML=`<tr><th>peer</th><th>src</th><th>height</th><th>latency</th><th>state</th></tr>`+pe.data.map(p=>`<tr><td>${p.ip||p.id.slice(0,12)+'…'}</td><td>${p.source}</td><td>${fmt(p.height)}</td><td>${p.latency??'-'} ms</td><td class="${p.state==='ok'||p.state==='neighbor'?'ok':p.state==='banned'?'bad':'dim'}">${p.state}</td></tr>`).join('');
+  const m=pe.meta;$('peersmeta').textContent=`legacy alive ${m.alive??0}/${m.known??0} · best ${fmt(m.bestHeight??0)}`+(m.irohEndpointId?` · iroh ${m.irohPeers} peers · id ${m.irohEndpointId.slice(0,10)}…`:'')+(m.gateways&&m.gateways.length?` · gateways ${m.gateways.join(', ')}`:'')+(m.fullPeers!==undefined?` · full ${m.fullPeers} · light ${m.lightPeers}`:'');
+  $('peers').innerHTML=`<tr><th>peer</th><th>src</th><th>type</th><th>height</th><th>latency</th><th>state</th></tr>`+pe.data.map(p=>`<tr><td>${p.ip||p.id.slice(0,12)+'…'}</td><td>${p.source}</td><td class="${p.nodeType==='full'?'ok':p.nodeType==='light'?'warn':'dim'}" title="${p.prunedBelow?'history from '+fmt(p.prunedBelow):''}">${p.nodeType||'?'}</td><td>${fmt(p.height)}</td><td>${p.latency??'-'} ms</td><td class="${p.state==='ok'||p.state==='neighbor'?'ok':p.state==='banned'?'bad':'dim'}">${p.state}</td></tr>`).join('');
   $('blocks').innerHTML=`<tr><th>height</th><th>time</th><th>tx</th><th>forger</th><th>fees</th><th>id</th></tr>`+bl.data.map(b=>`<tr><td>${fmt(b.height)}</td><td>${b.timestamp.human.slice(11,19)}</td><td>${b.transactions}</td><td>${b.generator.username||b.generator.address}</td><td>${(Number(b.forged.fee)/1e8).toFixed(2)}</td><td class="dim">${b.id.slice(0,16)}…</td></tr>`).join('');
  }catch(e){$('sync').textContent='api unreachable';$('sync').className='bad'}
 }

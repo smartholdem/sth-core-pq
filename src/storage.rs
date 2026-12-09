@@ -33,7 +33,9 @@ use std::path::Path;
 
 mod cold;
 mod history;
+mod light;
 pub use cold::{ColdOptions, ColdStatus};
+pub use light::{LightStatus, LIGHT_MIN_KEEP};
 pub use history::{HistoryOptions, HistoryStatus, HOT_TX_WINDOW};
 
 const PREFIX_BLOCK: &[u8] = b"b:";
@@ -1065,7 +1067,8 @@ impl Storage {
     /// Blocks `[from_height, from_height + limit)` ascending (used by sync / P2P).
     pub fn get_blocks_from(&self, from_height: u64, limit: usize) -> Result<Vec<Block>> {
         let mut out = Vec::with_capacity(limit);
-        if limit > 0 {
+        // light node: never hand out a gap — a peer asking below the pruned floor gets nothing and asks a full node
+        if limit > 0 && from_height >= self.pruned_below() {
             for b in self.blocks_between(from_height, from_height.saturating_add(limit as u64 - 1)) {
                 out.push(b?);
             }
@@ -2115,6 +2118,7 @@ impl Storage {
     /// drift (e.g. after fork rollbacks). Balance is only comparable for non-delegates (forged fees are not indexed);
     /// sObject / token market purchases move STH between parties not visible here and are reported in `skipped`.
     pub fn audit_wallet(&self, address: &str) -> Result<WalletAudit> {
+        self.require_full_history("audit-wallet")?;
         let tip = self.get_last_height()?;
         let mut acc: HashMap<String, WalletAudit> = HashMap::new();
         let mut cache = None;
@@ -2132,6 +2136,7 @@ impl Storage {
     /// (`sth-core audit-all`). Generator fees / rewards and TokenInit burns are reconstructed, so delegates are compared
     /// too. `progress(height)` is called every 10 000 blocks.
     pub fn audit_all(&self, mut progress: impl FnMut(u64)) -> Result<ChainAudit> {
+        self.require_full_history("audit-all")?;
         let tip = self.get_last_height()?;
         let mut acc: HashMap<String, WalletAudit> = HashMap::new();
         self.audit_scan(&mut acc, &mut HashMap::new(), 0, tip, &mut progress)?;
@@ -2146,6 +2151,7 @@ impl Storage {
     /// Aborts when the anchor block changed under us (fork rollback during the scan). Returns the report and the number
     /// of repaired wallets.
     pub fn audit_all_live(&self, fix: bool, mut progress: impl FnMut(u64)) -> Result<(ChainAudit, usize)> {
+        self.require_full_history("audit-all")?;
         let anchor_height = self.get_last_height()?;
         let anchor_id = self.get_block_by_height(anchor_height)?.and_then(|b| b.id);
         let mut acc: HashMap<String, WalletAudit> = HashMap::new();

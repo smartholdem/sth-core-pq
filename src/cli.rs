@@ -38,6 +38,8 @@ pub struct ChainParams {
     pub pq_fee_per_byte: u64,
     /// `tokenMarket.pricePerToken`: token-sell sends TokenSellV2 (price per whole token, fractional STH allowed).
     pub price_per_token: bool,
+    /// `sobjFees.tickerRegister`: registration fee of a type-5 (ticker) sObject.
+    pub sobj_ticker_register_fee: u64,
     /// SHIP-41: the node's dynamic fee policy (`transactionPool.dynamicFees`) when enabled; None = static fees.
     pub dynamic_fees: Option<DynamicFeesConfig>,
 }
@@ -67,6 +69,7 @@ impl ChainParams {
             pq_active: v["pq"]["active"] == true,
             pq_fee_per_byte: num(&v["pq"]["feePerByte"]),
             price_per_token: c["tokenMarket"]["pricePerToken"] == true,
+            sobj_ticker_register_fee: if c["sobjFees"]["tickerRegister"].is_null() { sobj::FEE_REGISTER } else { num(&c["sobjFees"]["tickerRegister"]) },
             dynamic_fees: {
                 let d = &v["transactionPool"]["dynamicFees"];
                 (d["enabled"] == true).then(|| DynamicFeesConfig {
@@ -513,7 +516,7 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             let height = match height { Some(r) => r.json::<Value>().await.ok().and_then(|v| v["data"]["now"].as_u64()).unwrap_or(0), None => 0 };
             let ms = network.milestone(height + 1);
             let dynamic_fees = cfg.mempool.dynamic_fees.enabled.then(|| cfg.mempool.dynamic_fees.clone());
-            (api, ChainParams { pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, price_per_token: ms.token_market.price_per_token, dynamic_fees })
+            (api, ChainParams { pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, price_per_token: ms.token_market.price_per_token, sobj_ticker_register_fee: ms.sobj_fees.ticker_register, dynamic_fees })
         }
         ChainSource::Api(api) => {
             let api = args.api.clone().unwrap_or_else(|| api.clone()).trim_end_matches('/').to_string();
@@ -623,7 +626,8 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             if let Some(x) = data {
                 d["ntfryData"] = json!(x);
             }
-            set(&mut body, json!({ "typeGroup": 2, "type": sobj::TYPE, "fee": sobj::FEE_REGISTER.to_string(), "asset": { "type": r#type, "subType": sub_type, "action": sobj::ACTION_REGISTER, "data": d } }));
+            let fee = if *r#type == crate::models::token::TICKER_SOBJ_TYPE { ms.sobj_ticker_register_fee } else { sobj::FEE_REGISTER };
+            set(&mut body, json!({ "typeGroup": 2, "type": sobj::TYPE, "fee": fee.to_string(), "asset": { "type": r#type, "subType": sub_type, "action": sobj::ACTION_REGISTER, "data": d } }));
         }
         TxCmd::SnRegister { name, node_id, key_file, roles, url, storage } => {
             let node_id = ctx.resolve_node_id(node_id.as_deref(), key_file.as_deref(), args.node_config.as_deref()).await?;

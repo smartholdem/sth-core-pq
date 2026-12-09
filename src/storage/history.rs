@@ -14,7 +14,7 @@
 //! blocks → files appended and fsynced → read back → one atomic sled batch removes the records and stores the manifest.
 //! Only blocks deeper than the undo depth are indexed here, so a rollback never reaches them.
 
-use super::cold::{id_bytes, io, lock, read_at, write_at, Cold, Manifest, Seg, SegSet, TXS, TX_REC};
+use super::cold::{id_bytes, io, lock, read_at, write_at, Cold, Manifest, Seg, SegSet, TX_REC};
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,8 @@ pub struct HistoryStatus {
     pub total_txs: u64,
     pub hot_txs: u64,
     pub cold_txs: u64,
+    /// Light node: transactions whose index was pruned together with their blocks.
+    pub pruned_txs: u64,
     /// Transactions still to move out of the main database.
     pub pending_txs: u64,
     pub copied_height: u64,
@@ -121,15 +123,21 @@ fn ordinal_of(rec: &[u8]) -> u64 {
 }
 
 impl Cold {
-    fn tx_read(&self, ordinal: u64, n: usize) -> Result<Vec<[u8; TX_REC]>> {
+    pub(super) fn tx_read(&self, ordinal: u64, n: usize) -> Result<Vec<[u8; TX_REC]>> {
         let mut bytes = vec![0u8; n * TX_REC];
-        read_at(&self.txs, ordinal * TX_REC as u64, &mut bytes)?;
+        // the manifest stays locked during the read: a light-node prune swaps the base and the file together
+        let m = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if ordinal < m.tx.base {
+            return Err(Error::NotFound(format!("transaction index record {ordinal} was pruned (light node)")));
+        }
+        read_at(&self.txs, (ordinal - m.tx.base) * TX_REC as u64, &mut bytes)?;
+        drop(m);
         Ok(bytes.chunks_exact(TX_REC).map(|c| c.try_into().expect("record")).collect())
     }
 
-    /// First ordinal (below `count`) whose transaction sits at `height` or above.
-    fn tx_ordinal(&self, height: u64, count: u64) -> Result<u64> {
-        let (mut lo, mut hi) = (0u64, count);
+    /// First ordinal (in `base..count`) whose transaction sits at `height` or above.
+    pub(super) fn tx_ordinal(&self, height: u64, base: u64, count: u64) -> Result<u64> {
+        let (mut lo, mut hi) = (base, count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             if entry(&self.tx_read(mid, 1)?[0]).height < height { lo = mid + 1 } else { hi = mid }
@@ -140,10 +148,11 @@ impl Cold {
     /// Ordinals `[a, b)` of the transactions in heights `lo..=hi`.
     fn tx_ordinals(&self, lo: u64, hi: u64) -> Result<(u64, u64)> {
         let (cursor, count) = self.tx_cursor();
-        if count == 0 || lo > cursor {
+        let base = self.tx_base();
+        if count <= base || lo > cursor {
             return Ok((0, 0));
         }
-        Ok((self.tx_ordinal(lo, count)?, if hi >= cursor { count } else { self.tx_ordinal(hi + 1, count)? }))
+        Ok((self.tx_ordinal(lo, base, count)?, if hi >= cursor { count } else { self.tx_ordinal(hi + 1, base, count)? }))
     }
 }
 
@@ -207,10 +216,10 @@ impl Storage {
             return ivec_to_height(&v).map(Some);
         }
         let (Some(c), Some(raw)) = (&self.cold, id_bytes(id)) else { return Ok(None) };
-        let count = c.tx_cursor().1;
+        let (count, base) = (c.tx_cursor().1, c.tx_base());
         for rec in c.tx_ids.find(&raw[..8])? {
             let ordinal = ordinal_of(&rec);
-            if ordinal < count {
+            if (base..count).contains(&ordinal) {
                 // the index holds 8 bytes of the id: txs.dat confirms the match
                 let full = c.tx_read(ordinal, 1)?[0];
                 if full[6..] == raw {
@@ -376,7 +385,7 @@ impl Storage {
         if ids.is_empty() {
             return Ok(None);
         }
-        write_at(&c.txs, m.tx.count * TX_REC as u64, &dat, true)?;
+        write_at(&c.txs, (m.tx.count - m.tx.base) * TX_REC as u64, &dat, true)?;
         let id_seg = c.tx_ids.write(m.seg_seq, &mut ids)?;
         let wt_seg = c.tx_wt.write(m.seg_seq + 1, &mut wts)?;
         let back: Vec<u8> = c.tx_read(m.tx.count, ids.len())?.concat();
@@ -422,14 +431,22 @@ impl Storage {
         }
         let _writer = lock(&c.write_lock);
         let (cursor, count) = c.tx_cursor();
+        let base = c.tx_base();
         let hot = self.transaction_count()?.saturating_sub(count);
         let window = c.hot_window.load(Ordering::Relaxed);
         let keep = c.tx_keep.load(Ordering::Relaxed);
         let limit = self.get_last_height()?.min(scanned_tip).saturating_sub(keep);
-        if hot <= window || limit <= cursor {
+        // light node: the index below the prune floor must reach the flat files (only from there it is pruned)
+        let floor = self.light_floor(c)?;
+        let force = floor > cursor + 1;
+        if (hot <= window && !force) || limit <= cursor {
             return Ok(0);
         }
-        let (heights, last, n) = self.collect_heights(cursor + 1, limit, (hot - window).min(max_txs))?;
+        let (to, budget) = if hot > window { (limit, (hot - window).min(max_txs)) } else { (limit.min(floor - 1), max_txs) };
+        if to <= cursor {
+            return Ok(0);
+        }
+        let (heights, last, n) = self.collect_heights(cursor + 1, to, budget)?;
         if last <= cursor {
             return Ok(0);
         }
@@ -462,7 +479,7 @@ impl Storage {
         // a rollback moved the tip while the batch was written: leave sled alone, the next pass re-evaluates
         if self.get_last_height()?.saturating_sub(keep) < last {
             tracing::debug!(last, "transaction index: the tip moved back while a batch was written — batch dropped");
-            lock(&c.txs).set_len(count * TX_REC as u64).map_err(io)?;
+            lock(&c.txs).set_len((count - base) * TX_REC as u64).map_err(io)?;
             for seg in segs.iter().flat_map(|(a, b)| [a, b]) {
                 let _ = std::fs::remove_file(c.dir.join(&seg.meta.file));
             }
@@ -490,7 +507,7 @@ impl Storage {
         let started = std::time::Instant::now();
         let mut m = c.next_manifest();
         tracing::warn!(upto = m.tx.height, "transaction index: a flat file is missing or damaged — rebuilding it from the blocks");
-        (m.tx.count, m.tx.id_segs, m.tx.wt_segs) = (0, Vec::new(), Vec::new());
+        (m.tx.count, m.tx.id_segs, m.tx.wt_segs) = (m.tx.base, Vec::new(), Vec::new());
         lock(&c.txs).set_len(0).map_err(io)?;
         c.tx_ids.set(Vec::new());
         c.tx_wt.set(Vec::new());
@@ -527,7 +544,8 @@ impl Storage {
         let (cursor, count) = c.tx_cursor();
         let window = c.hot_window.load(Ordering::Relaxed);
         let limit = self.get_last_height().unwrap_or(0).saturating_sub(c.tx_keep.load(Ordering::Relaxed));
-        limit > cursor && self.transaction_count().unwrap_or(0).saturating_sub(count) > window + window / 10
+        let light_behind = self.light_floor(c).unwrap_or(0) > cursor + 1_000;
+        limit > cursor && (light_behind || self.transaction_count().unwrap_or(0).saturating_sub(count) > window + window / 10)
     }
 
     /// Move the index of everything older than the hot window to the flat files. Safe on a running node, resumable
@@ -574,6 +592,7 @@ impl Storage {
         let off = HistoryStatus { total_txs: total, hot_txs: total, main_bytes, main_cache_mb: self.cache_mb, ..Default::default() };
         let Some(c) = &self.cold else { return Ok(off) };
         let (cursor, count) = c.tx_cursor();
+        let base = c.tx_base();
         if !c.tx_enabled && count == 0 {
             return Ok(off);
         }
@@ -584,17 +603,18 @@ impl Storage {
         let done = count as f64;
         Ok(HistoryStatus {
             enabled: true,
-            path: c.dir.join(TXS).display().to_string(),
+            path: c.dir.join(c.manifest().txs_name()).display().to_string(),
             hot_window: window,
             total_txs: total,
             hot_txs: total.saturating_sub(count),
-            cold_txs: count,
+            cold_txs: count - base,
+            pruned_txs: base,
             pending_txs: pending,
             copied_height: cursor,
             running,
             progress_percent: if pending == 0 { 100.0 } else { (done / (done + pending as f64) * 1000.0).floor() / 10.0 },
             main_bytes,
-            history_bytes: count * TX_REC as u64 + c.tx_ids.bytes() + c.tx_wt.bytes(),
+            history_bytes: (count - base) * TX_REC as u64 + c.tx_ids.bytes() + c.tx_wt.bytes(),
             segments: c.tx_ids.list().len() + c.tx_wt.list().len(),
             main_cache_mb: self.cache_mb,
             last_error: lock(&c.tx_error).clone(),

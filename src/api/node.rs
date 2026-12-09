@@ -34,6 +34,8 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
         "irohWalletApi": st.iroh.as_ref().map(|i| i.wallet_api.stats_json()),
         "blocksCount": network_height as i64 - h as i64,
         "timestamp": st.network.now_epoch(),
+        "nodeType": st.storage.node_type(),
+        "light": st.storage.light_status(),
     } })))
 }
 
@@ -85,6 +87,7 @@ pub async fn configuration(State(st): State<Shared>) -> ApiResult {
             "tokens": m.tokens,
             "tokenMarket": token_market_json(m),
             "masternodes": masternodes_json(m),
+            "sobjFees": { "register": crate::models::sobj::FEE_REGISTER.to_string(), "tickerRegister": m.sobj_fees.ticker_register.to_string() },
             "tokenFees": { "init": m.token_fees.init.to_string(), "transfer": m.token_fees.transfer.to_string(), "transferPerRecipient": m.token_fees.transfer_per_recipient.to_string(), "mint": m.token_fees.mint.to_string(), "burn": m.token_fees.burn.to_string(), "meta": m.token_fees.meta.to_string(), "initBurnPercent": m.token_fees.init_burn_percent, "initBurn": m.token_fees.init_burn().to_string() }, "tokenMetaMaxLogoBytes": crate::models::token::META_MAX_LOGO, "sobjV2": m.sobj_v2, "strictBalance": m.strict_balance, "minCoreVersion": m.min_core_version,
             "tokenTransferMaxRecipients": m.token_transfer_max_recipients,
             "tokenTickerSobjType": crate::models::token::TICKER_SOBJ_TYPE,
@@ -131,8 +134,9 @@ fn masternodes_json(m: &crate::config::Milestone) -> Value {
 pub async fn transaction_fees(State(st): State<Shared>) -> ApiResult {
     use crate::models::sobj;
     let mut data = json!({ "1": Value::Object(static_fee_map(&st)?) });
-    if st.network.milestone(last_height(&st)? + 1).sobj_active {
-        data["2"] = json!({ "sobjRegistration": sobj::FEE_REGISTER.to_string(), "sobjUpdate": sobj::FEE_UPDATE.to_string(), "sobjResignation": sobj::FEE_RESIGN.to_string() });
+    let m = st.network.milestone(last_height(&st)? + 1);
+    if m.sobj_active {
+        data["2"] = json!({ "sobjRegistration": sobj::FEE_REGISTER.to_string(), "sobjTickerRegistration": m.sobj_fees.ticker_register.to_string(), "sobjUpdate": sobj::FEE_UPDATE.to_string(), "sobjResignation": sobj::FEE_RESIGN.to_string() });
     }
     Ok(Json(json!({ "data": data })))
 }
@@ -359,6 +363,7 @@ pub async fn peer_dashboard(State(st): State<Shared>, Query(q): Query<Params>) -
             items.push(json!({
                 "id": p.id.to_string(), "source": "iroh", "height": p.height, "latency": p.latency_ms, "gateway": p.gateway,
                 "neighbor": p.neighbor, "messages": p.messages, "failures": p.failures,
+                "nodeType": p.node_type, "prunedBelow": (p.pruned_below > 0).then_some(p.pruned_below),
                 "lastSeen": now.saturating_duration_since(p.last_seen).as_secs(),
                 "state": if p.neighbor { "neighbor" } else { "known" },
             }));
@@ -380,6 +385,8 @@ pub async fn peer_dashboard(State(st): State<Shared>, Query(q): Query<Params>) -
             let banned = p.is_banned(now);
             json!({
                 "ip": p.ip, "port": table.port(), "source": "legacy", "version": p.version,
+                // TS core 3 nodes are always full; a PQ Node says `light` with a marker plugin
+                "nodeType": if p.successes == 0 { None } else if p.light { Some("light") } else { Some("full") },
                 "height": p.height, "lag": best.saturating_sub(p.height),
                 "latency": p.latency_ms, "latencyHistory": p.latency_history,
                 "score": p.score(best),
@@ -402,6 +409,8 @@ pub async fn peer_dashboard(State(st): State<Shared>, Query(q): Query<Params>) -
     out["meta"]["known"] = json!(table.len());
     out["meta"]["bestHeight"] = json!(best);
     out["meta"]["localHeight"] = json!(local);
+    let kinds = |t: &str| out["data"].as_array().map_or(0, |a| a.iter().filter(|p| p["nodeType"] == t).count());
+    (out["meta"]["fullPeers"], out["meta"]["lightPeers"]) = (json!(kinds("full")), json!(kinds("light")));
     Ok(Json(out))
 }
 

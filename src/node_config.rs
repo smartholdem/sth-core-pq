@@ -27,6 +27,8 @@ pub struct NodeConfig {
     pub history: HistoryConfig,
     /// Cold block store (0.26.0): blocks deeper than the undo margin live in flat files outside sled.
     pub cold_blocks: ColdBlocksConfig,
+    /// `storage:` — light node mode for any node (relay or delegate).
+    pub storage: StorageSection,
     /// Count the wallets for the startup banner (a full `w:` key scan, ~1–3 s on a mainnet database with a cold page
     /// cache). Informational only — the state itself lives in sled and is never regenerated at start (unlike the
     /// legacy "State Generation" steps); registered delegates are always counted (cheap `wu:` index).
@@ -120,11 +122,32 @@ pub struct DelegateConfig {
     /// Double-forge guard: a delegate key loaded on two nodes at once is detected and (mode yield) its slots are skipped
     /// here so the network is not split. See `delegate::guard`.
     pub guard: DoubleForgeGuardConfig,
+    /// Deprecated alias (0.29.0) of `storage.light` / `storage.light_keep_blocks`; not written to new configs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub light_keep_blocks: Option<u64>,
+}
+
+/// `storage:` — light node (optional, off by default, any node type): keep only the newest `light_keep_blocks` blocks and
+/// their transaction index, delete everything deeper. State, consensus, forging and relaying are unchanged; old blocks /
+/// transactions are not served (API 404, P2P empty). Irreversible: a full history again needs a resync from scratch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StorageSection {
+    pub light: bool,
+    pub light_keep_blocks: u64,
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self { light: false, light_keep_blocks: 1_000_000 }
+    }
 }
 
 impl Default for DelegateConfig {
     fn default() -> Self {
-        Self { enabled: false, secrets: Vec::new(), secrets_file: String::new(), pq_secrets: Vec::new(), broadcast_fanout: 6, quorum_share: 0.5, min_quorum_peers: 3, forge_over_minority: true, announce: true, guard: DoubleForgeGuardConfig::default() }
+        Self { enabled: false, secrets: Vec::new(), secrets_file: String::new(), pq_secrets: Vec::new(), broadcast_fanout: 6, quorum_share: 0.5, min_quorum_peers: 3, forge_over_minority: true, announce: true, guard: DoubleForgeGuardConfig::default(), light: None, light_keep_blocks: None }
     }
 }
 
@@ -483,7 +506,12 @@ impl NodeConfig {
         crate::storage::StorageOptions {
             cache_mb: self.effective_db_cache_mb(),
             history: self.history_options(),
-            cold: crate::storage::ColdOptions { enabled: c.enabled, path: (!c.path.trim().is_empty()).then(|| std::path::PathBuf::from(c.path.trim())), ..Default::default() },
+            cold: crate::storage::ColdOptions {
+                enabled: c.enabled,
+                path: (!c.path.trim().is_empty()).then(|| std::path::PathBuf::from(c.path.trim())),
+                light_keep: if self.light_enabled() { self.light_keep_blocks() } else { 0 },
+                ..Default::default()
+            },
             rebuild,
         }
     }
@@ -509,6 +537,7 @@ impl Default for NodeConfig {
             low_memory: false,
             history: HistoryConfig::default(),
             cold_blocks: ColdBlocksConfig::default(),
+            storage: StorageSection::default(),
             startup_scan: true,
             api: ApiConfig::default(),
             sync: SyncSection::default(),
@@ -580,6 +609,9 @@ impl NodeConfig {
                 cfg.network_dir = parent.join(dir).display().to_string();
             }
         }
+        if cfg.delegate.light.is_some() || cfg.delegate.light_keep_blocks.is_some() {
+            tracing::warn!(file = %path.display(), "delegate.light / delegate.light_keep_blocks are deprecated (still honoured) — move them to the storage: section");
+        }
         Ok(cfg)
     }
 
@@ -615,6 +647,21 @@ impl NodeConfig {
         if self.delegate.min_quorum_peers == 0 {
             return Err(Error::Config("delegate.min_quorum_peers must be >= 1".into()));
         }
+        let d = StorageSection::default();
+        if self.delegate.light.is_some_and(|v| v != self.storage.light && self.storage.light != d.light) {
+            return Err(Error::Config("storage.light and its old alias delegate.light have different values; keep only storage.light".into()));
+        }
+        if self.delegate.light_keep_blocks.is_some_and(|v| v != self.storage.light_keep_blocks && self.storage.light_keep_blocks != d.light_keep_blocks) {
+            return Err(Error::Config("storage.light_keep_blocks and its old alias delegate.light_keep_blocks have different values; keep only storage.light_keep_blocks".into()));
+        }
+        if self.light_enabled() {
+            if !self.cold_blocks.enabled || !self.history.enabled {
+                return Err(Error::Config("storage.light needs cold_blocks.enabled: true and history.enabled: true (old data is deleted from the cold store)".into()));
+            }
+            if self.light_keep_blocks() < crate::storage::LIGHT_MIN_KEEP {
+                return Err(Error::Config(format!("storage.light_keep_blocks must be >= {}", crate::storage::LIGHT_MIN_KEEP)));
+            }
+        }
         if self.history.hot_window < 1_000 {
             return Err(Error::Config("history.hot_window must be >= 1000".into()));
         }
@@ -632,6 +679,18 @@ impl NodeConfig {
     }
 
     /// Network files from `network_dir`, or the embedded mainnet set.
+    /// `storage.light`, or the deprecated `delegate.light` when only that one is set.
+    pub fn light_enabled(&self) -> bool {
+        self.storage.light || (self.storage.light == StorageSection::default().light && self.delegate.light == Some(true))
+    }
+
+    pub fn light_keep_blocks(&self) -> u64 {
+        match self.delegate.light_keep_blocks {
+            Some(v) if self.storage.light_keep_blocks == StorageSection::default().light_keep_blocks => v,
+            _ => self.storage.light_keep_blocks,
+        }
+    }
+
     pub fn load_network(&self) -> Result<crate::config::Network> {
         if self.network_dir.trim().is_empty() {
             Ok(crate::config::Network::mainnet())
@@ -687,6 +746,10 @@ impl NodeConfig {
 \
              #          flat files in the cold store directory (enabled: true). Verified before anything leaves sled, resumable.
 \
+             # storage: light (false) = light node, for a relay or a delegate alike — keep only the newest light_keep_blocks\n\
+             #          (1 000 000 ≈ 3 months, min 10 000) blocks and their transaction index, delete older history\n\
+             #          (IRREVERSIBLE: a full node again needs a resync from scratch). Old blocks are not served to API / peers;\n\
+             #          new nodes sync history from full nodes, so keep some full nodes in the network.\n\
              # startup_scan: count the wallets for the startup banner (full key scan, ~1–3 s on mainnet). Informational only —\n\
              #               the state is kept in sled incrementally; integrity is checked by `sth-core audit-all`, not at start.\n\
              # freeze_abort_secs: runtime freeze watchdog — an OS thread aborts the process (systemd restarts it) when the async\n\

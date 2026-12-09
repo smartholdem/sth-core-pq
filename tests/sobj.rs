@@ -261,6 +261,28 @@ fn sobj_v2_rules_and_ntfry_data_alias() {
     assert!(legacy.try_block(vec![bad]).unwrap_err().contains("invalid ntfryData"));
 }
 
+/// milestone `sobjFees.tickerRegister`: only type-5 registration changes price; other types and actions keep legacy fees.
+#[test]
+fn ticker_registration_fee_from_milestone() {
+    let ms = MAINNET_MILESTONES_JSON.replace("\"ship11\": true", "\"ship11\": true, \"aip36\": true, \"sobjFees\": { \"tickerRegister\": \"50000000000\" }");
+    let net = Network::from_json(MAINNET_NETWORK_JSON, &ms, MAINNET_EXCEPTIONS_JSON, MAINNET_GENESIS_GZ).unwrap();
+    let alice = KeyPair::from_passphrase("alice").unwrap();
+    let addr = alice.address(63).unwrap();
+    let mut c = Chain::new(net);
+    c.storage.update_wallet_state(&addr, 100_000_000_000_000, 0).unwrap();
+    let reg = |nonce, type_: u8, name: &str, fee| sign(sobj_tx(&alice, nonce, fee, serde_json::json!({ "type": type_, "subType": 0, "action": 0, "data": { "name": name, "ipfsData": "QmV1a2b3c4d5e6f7g8h9" } })), &alice);
+
+    let e = c.try_block(vec![reg(1, 5, "COFFEE", sobj::FEE_REGISTER)]).unwrap_err();
+    assert!(e.contains("StaticFeeMismatchError") && e.contains("50000000000"), "{e}");
+    let before = c.storage.get_wallet(&addr).unwrap().unwrap().balance;
+    c.try_block(vec![reg(1, 5, "COFFEE", 50_000_000_000)]).unwrap();
+    assert_eq!(c.storage.get_wallet(&addr).unwrap().unwrap().balance, before - 50_000_000_000);
+
+    assert!(c.try_block(vec![reg(2, 1, "shop", 50_000_000_000)]).unwrap_err().contains("StaticFeeMismatchError"));
+    c.try_block(vec![reg(2, 1, "shop", sobj::FEE_REGISTER)]).unwrap();
+}
+
+
 /// sobjV2 transfer: sObject + token registry move to the new owner; old owner loses control; rollback restores; A→B→C in one block.
 #[test]
 fn sobj_transfer_moves_object_and_token() {

@@ -180,6 +180,12 @@ impl NodeContext {
         tokio::spawn(crate::ntp::monitor(self.config.ntp_server.clone(), std::time::Duration::from_secs(600)));
         tokio::spawn(crate::mem::watchdog(std::time::Duration::from_secs(600)));
         crate::mem::set_low_memory(self.config.low_memory);
+        let light = self.storage.light_status();
+        if light.enabled {
+            tracing::warn!(keep_blocks = light.keep_blocks, pruned_below = light.pruned_below, "LIGHT NODE: blocks deeper than the light window are deleted with their transaction index (irreversible); old blocks are not served to peers / API");
+        } else if light.pruned_below > 0 {
+            tracing::warn!(pruned_below = light.pruned_below, "storage.light is off, but this database was pruned: blocks below {} are missing — a full history needs a resync from scratch", light.pruned_below);
+        }
         spawn_history_archiver(self.storage.clone());
         crate::mem::spawn_freeze_watchdog(self.config.freeze_abort_secs, self.config.alerts.clone(), crate::alerts::node_label(&self.config, &self.network.name));
         self.start_iroh().await?;
@@ -452,6 +458,16 @@ fn spawn_history_archiver(storage: Arc<Storage>) {
                     Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(error = %e, "transaction index: move stopped (nothing was lost) — retrying in 5 min");
+                        std::thread::sleep(Duration::from_secs(270));
+                    }
+                }
+            }
+            if storage.light_due() {
+                match storage.light_prune() {
+                    Ok(n) if n > 0 => tracing::info!(pruned = n, first_kept = storage.pruned_below(), "light node: history below the light window deleted"),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "light node: prune stopped (nothing was deleted) — retrying in 5 min");
                         std::thread::sleep(Duration::from_secs(270));
                     }
                 }

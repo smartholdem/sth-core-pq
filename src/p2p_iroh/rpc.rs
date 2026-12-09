@@ -47,6 +47,8 @@ impl RpcHandler {
                     nethash: self.storage.network().nethash.clone(),
                     height: last.as_ref().map(|b| b.height).unwrap_or(0),
                     id: last.and_then(|b| b.id),
+                    light: self.storage.node_type() == "light",
+                    pruned_below: self.storage.pruned_below(),
                 },
                 Err(e) => Response::Error { message: e.to_string() },
             },
@@ -155,8 +157,9 @@ pub async fn fetch_status(endpoint: &Endpoint, peers: &IrohPeers, nethash: &str,
             peers.record_rpc(id, None, None);
             Err(Error::Sync(format!("iroh peer {} is on another network (nethash {}…)", id.fmt_short(), &theirs[..theirs.len().min(12)])))
         }
-        Ok(Response::Status { height, id: block_id, .. }) => {
+        Ok(Response::Status { height, id: block_id, light, pruned_below, .. }) => {
             peers.record_rpc(id, Some(started.elapsed().as_millis() as u64), Some(height));
+            peers.set_node_type(id, light, pruned_below);
             if let Some(kind) = pool().lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(path_kind) {
                 peers.set_path(id, kind);
             }

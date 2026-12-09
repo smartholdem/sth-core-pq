@@ -95,11 +95,20 @@ pub enum Response {
         nethash: String,
         height: u64,
         id: Option<String>,
+        /// 0.29+: light node (history pruned below `prunedBelow`); absent = full node (older nodes are always full).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        light: bool,
+        #[serde(default, rename = "prunedBelow", skip_serializing_if = "is_zero")]
+        pruned_below: u64,
     },
     Blocks { blocks: Vec<Block> },
     Finality { certificate: Option<crate::storage::FinalityCert> },
     Addrs { records: Vec<super::addrbook::SignedAddr> },
     Error { message: String },
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl GossipMessage {
@@ -109,5 +118,23 @@ impl GossipMessage {
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_light_fields_are_optional_both_ways() {
+        let old = r#"{"type":"status","version":1,"coreVersion":"0.28.2","nethash":"ab","height":5,"id":null}"#;
+        let Response::Status { light, pruned_below, .. } = serde_json::from_str(old).unwrap() else { panic!() };
+        assert_eq!((light, pruned_below), (false, 0), "older nodes are full");
+        let full = Response::Status { version: 1, core_version: "x".into(), nethash: "ab".into(), height: 5, id: None, light: false, pruned_below: 0 };
+        let wire = serde_json::to_string(&full).unwrap();
+        assert!(!wire.contains("light") && !wire.contains("prunedBelow"), "full node wire format unchanged: {wire}");
+        let light = Response::Status { version: 1, core_version: "x".into(), nethash: "ab".into(), height: 5, id: None, light: true, pruned_below: 7 };
+        let wire = serde_json::to_string(&light).unwrap();
+        assert!(wire.contains(r#""light":true"#) && wire.contains(r#""prunedBelow":7"#), "{wire}");
     }
 }

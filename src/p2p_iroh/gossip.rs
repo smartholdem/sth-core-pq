@@ -320,7 +320,7 @@ fn on_peers(
     for h in hints.iter().filter(|h| h.port == table.port()).take(64) {
         if table.add(&h.ip) {
             table.record_success(&h.ip, Duration::from_millis(h.latency_ms.max(1)), Some(h.height));
-            table.set_version(&h.ip, &h.version, false);
+            table.set_version(&h.ip, &h.version, false, false);
             added += 1;
         }
     }

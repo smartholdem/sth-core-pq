@@ -100,6 +100,8 @@ pub struct Milestone {
     pub token_transfer_max_recipients: u16,
     pub token_market: TokenMarketParams,
     pub masternodes: MasternodeParams,
+    /// `milestones[].sobjFees` — milestone-switchable sObject fees.
+    pub sobj_fees: SobjFees,
     /// sObject rules v2: `ntfryData` = any UTF-8 ≤ 255 bytes, type-5 names must be tickers. Off on mainnet until all
     /// delegates run this core (legacy nodes keep the base58 / free-name rules). `entityV2` is read as an alias.
     #[serde(default, alias = "entityV2")]
@@ -234,6 +236,20 @@ impl Default for MasternodeParams {
     }
 }
 
+/// `milestones[].sobjFees` — registration fee of a ticker sObject (type 5); other types keep the legacy 50 STH.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SobjFees {
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub ticker_register: u64,
+}
+
+impl Default for SobjFees {
+    fn default() -> Self {
+        Self { ticker_register: crate::models::sobj::FEE_REGISTER }
+    }
+}
+
 /// `milestones[].tokenMarket` — SHIP-43 partial sell orders for token balances (Rust-only network).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -325,6 +341,7 @@ impl Default for Milestone {
             token_fees: TokenFees::default(),
             token_market: TokenMarketParams::default(),
             masternodes: MasternodeParams::default(),
+            sobj_fees: SobjFees::default(),
             token_transfer_max_recipients: 64,
             finality: FinalityParams::default(),
             sobj_v2: false,
@@ -351,6 +368,13 @@ impl Milestone {
     /// Static fee of a core transaction type by its camelCase name (`transfer`, `vote`, ...).
     pub fn static_fee(&self, name: &str) -> u64 {
         self.fees.static_fees.get(name).copied().unwrap_or(0)
+    }
+    /// Exact fee of an sObject action (type-5 registration follows `sobjFees.tickerRegister`).
+    pub fn sobj_fee(&self, type_: u8, action: u8) -> Option<u64> {
+        if action == crate::models::sobj::ACTION_REGISTER && type_ == crate::models::token::TICKER_SOBJ_TYPE {
+            return Some(self.sobj_fees.ticker_register);
+        }
+        crate::models::sobj::static_fee(action)
     }
     /// Static fee of a core transaction type id (0 for unknown types).
     pub fn static_fee_for_type(&self, type_: u16) -> u64 {
@@ -428,6 +452,24 @@ fn canonical_milestone_keys(entry: &Value) -> Value {
         out.insert(key, v.clone());
     }
     Value::Object(out)
+}
+
+/// `staticFees.ntfry` is accepted as an alias of the legacy `ipfs` key (type 5); both with different values is an error.
+fn canonical_static_fees(mut entry: Value) -> Result<Value> {
+    let height = entry["height"].clone();
+    let Some(fees) = entry.pointer_mut("/fees/staticFees").and_then(Value::as_object_mut) else { return Ok(entry) };
+    if let Some(ntfry) = fees.remove("ntfry") {
+        match fees.get("ipfs") {
+            Some(ipfs) if ipfs.to_string().trim_matches('"') != ntfry.to_string().trim_matches('"') => {
+                return Err(Error::Config(format!("milestones.json: fees.staticFees has both \"ipfs\" ({ipfs}) and its alias \"ntfry\" ({ntfry}) with different values (height {height}); keep one key")));
+            }
+            Some(_) => {}
+            None => {
+                fees.insert("ipfs".into(), ntfry);
+            }
+        }
+    }
+    Ok(entry)
 }
 
 fn deep_merge(base: &mut Value, patch: &Value) {
@@ -550,7 +592,7 @@ impl Network {
         let mut merged = Value::Object(Map::new());
         let mut milestones = Vec::with_capacity(entries.len());
         for e in entries {
-            deep_merge(&mut merged, &canonical_milestone_keys(e));
+            deep_merge(&mut merged, &canonical_static_fees(canonical_milestone_keys(e))?);
             let m: Milestone = serde_json::from_value(merged.clone()).map_err(|e| Error::Config(format!("milestones.json: {e}")))?;
             if m.token_fees.init_burn_percent > 100 {
                 return Err(Error::Config(format!("milestones.json: tokenFees.initBurnPercent must be 0..=100 (height {})", m.height)));
@@ -749,8 +791,25 @@ mod tests {
         assert!(!n.milestone(12_949_999).token_market.price_per_token);
         let v2 = n.milestone(12_950_000);
         assert!(v2.token_market.price_per_token && v2.token_market.enabled && v2.tokens);
-        assert_eq!((v2.token_market.max_open_orders, v2.min_core_version.as_str()), (64, "0.28.0"));
+        assert_eq!((v2.token_market.max_open_orders, v2.min_core_version.as_str()), (64, "0.28.2"));
+        assert_eq!(n.milestone(12_949_999).sobj_fee(5, 0), Some(5_000_000_000));
+        assert_eq!(v2.sobj_fee(5, 0), Some(50_000_000_000));
+        assert_eq!(v2.sobj_fee(7, 0), Some(5_000_000_000));
+        assert_eq!(v2.sobj_fee(5, 1), Some(500_000_000));
         assert_eq!(m.static_fee("transfer"), 100_000_000);
+    }
+
+    #[test]
+    fn static_fees_ntfry_alias() {
+        let load = |fees: &str| Network::from_json(MAINNET_NETWORK_JSON, &MAINNET_MILESTONES_JSON.replacen("\"ntfry\": 500000000", fees, 1), MAINNET_EXCEPTIONS_JSON, MAINNET_GENESIS_GZ);
+        assert_eq!(Network::mainnet().milestone(1).static_fee_for_type(5), 500_000_000, "mainnet milestones.json uses ntfry");
+        let n = load("\"ntfry\": 700000000").unwrap();
+        assert_eq!(n.milestone(1).static_fee("ipfs"), 700_000_000);
+        assert_eq!(n.milestone(1).static_fee_for_type(5), 700_000_000);
+        assert!(n.milestone(1).fees.static_fees.get("ntfry").is_none());
+        assert_eq!(load("\"ipfs\": 500000000, \"ntfry\": \"500000000\"").unwrap().milestone(1).static_fee("ipfs"), 500_000_000);
+        let e = load("\"ipfs\": 500000000, \"ntfry\": 0").unwrap_err().to_string();
+        assert!(e.contains("\"ntfry\"") && e.contains("different values"), "{e}");
     }
 
     #[test]

@@ -22,6 +22,16 @@ pub struct IrohPeerInfo {
     pub gateway: Option<String>,
     /// "direct" / "relay" — path of the last RPC connection (holepunching succeeded or not).
     pub path: Option<&'static str>,
+    /// From `GetStatus`: `full` / `light` (None = not asked yet) and the light node's first stored height.
+    pub node_type: Option<&'static str>,
+    pub pruned_below: u64,
+}
+
+impl IrohPeerInfo {
+    /// Can serve blocks from `height` on (unknown / full peers: yes; light peers: only above their floor).
+    pub fn has_history_from(&self, height: u64) -> bool {
+        self.pruned_below == 0 || height >= self.pruned_below
+    }
 }
 
 /// Gossip topic index for [`IrohPeers::set_neighbor`].
@@ -51,6 +61,8 @@ impl IrohPeers {
             neighbor: false,
             neighbor_topics: [false; 3],
             gateway: None,
+            node_type: None,
+            pruned_below: 0,
         })
     }
 
@@ -88,6 +100,12 @@ impl IrohPeers {
         if let Some(h) = height {
             p.height = p.height.max(h);
         }
+    }
+
+    pub fn set_node_type(&self, id: EndpointId, light: bool, pruned_below: u64) {
+        let mut map = self.lock();
+        let p = Self::entry(&mut map, id);
+        (p.node_type, p.pruned_below) = (Some(if light { "light" } else { "full" }), pruned_below);
     }
 
     pub fn set_path(&self, id: EndpointId, kind: &'static str) {

@@ -28,6 +28,8 @@ pub struct PeerStats {
     pub version: String,
     /// Advertises the `@smartholdem/core-pq` plugin in `getStatus` = another PQ Node (relay coverage stats).
     pub pq: bool,
+    /// Advertises the `@smartholdem/core-light` plugin = a light PQ Node (keeps only its newest blocks).
+    pub light: bool,
     /// The peer's own accepted peer list from the last probe (`getPeers`) — what legacy shows in `/api/peers`.
     pub accepted_peers: Vec<String>,
     pub last_ok: Option<Instant>,
@@ -63,6 +65,7 @@ impl PeerStats {
             total_failures: 0,
             version: String::new(),
             pq: false,
+            light: false,
             accepted_peers: Vec::new(),
             last_ok: None,
             banned_until: None,
@@ -179,10 +182,10 @@ impl PeerTable {
         }
     }
 
-    pub fn set_version(&self, ip: &str, version: &str, pq: bool) {
+    pub fn set_version(&self, ip: &str, version: &str, pq: bool, light: bool) {
         if let Some(p) = self.lock().get_mut(ip) {
             p.version = version.to_string();
-            p.pq = pq;
+            (p.pq, p.light) = (pq, light);
         }
     }
 
@@ -239,6 +242,18 @@ impl PeerTable {
         let best = map.values().filter(|p| !p.is_banned(now)).map(|p| p.height).max().unwrap_or(0);
         let mut v: Vec<&PeerStats> = map.values().filter(|p| !p.is_banned(now) && !p.is_blocks_parked(now)).collect();
         v.sort_by_key(|p| (p.blocks_score(best), &p.ip));
+        v.into_iter().take(n).map(|p| p.ip.clone()).collect()
+    }
+
+    /// [`Self::best_for_blocks`] for a range starting at `from`: full peers first; a light peer only while `from` is
+    /// inside the window every light node keeps (`LIGHT_MIN_KEEP` below its tip), so a new node always syncs from full ones.
+    pub fn best_for_blocks_from(&self, n: usize, from: u64) -> Vec<String> {
+        let now = Instant::now();
+        let map = self.lock();
+        let best = map.values().filter(|p| !p.is_banned(now)).map(|p| p.height).max().unwrap_or(0);
+        let serves = |p: &PeerStats| !p.light || p.height.saturating_sub(from) < crate::storage::LIGHT_MIN_KEEP;
+        let mut v: Vec<&PeerStats> = map.values().filter(|p| !p.is_banned(now) && !p.is_blocks_parked(now) && serves(p)).collect();
+        v.sort_by_key(|p| (p.light, p.blocks_score(best), &p.ip));
         v.into_iter().take(n).map(|p| p.ip.clone()).collect()
     }
 
@@ -311,7 +326,7 @@ impl PeerTable {
                 Some(p) => {
                     alive += 1;
                     self.record_success(&ip, p.latency, Some(p.height));
-                    self.set_version(&ip, &p.version, p.pq);
+                    self.set_version(&ip, &p.version, p.pq, p.light);
                     if let Some(st) = self.lock().get_mut(&ip) {
                         st.accepted_peers = p.accepted;
                     }
@@ -330,6 +345,7 @@ struct Probe {
     height: u64,
     version: String,
     pq: bool,
+    light: bool,
     peers: Vec<String>,
     /// Unfiltered `getPeers` answer (any port) — the peer's accepted set for `acceptance_check`.
     accepted: Vec<String>,
@@ -365,12 +381,12 @@ async fn probe(ip: &str, port: u16, timeout: Duration) -> Option<Probe> {
     let status = peer.get_status().await.ok()?;
     let latency = started.elapsed();
     let height = status.state.as_ref().map(|s| s.height as u64).unwrap_or(0);
-    let (version, pq) = status.config.map(|c| (c.version, c.plugins.contains_key(super::server::CORE_PQ_PLUGIN))).unwrap_or_default();
+    let (version, pq, light) = status.config.map(|c| (c.version, c.plugins.contains_key(super::server::CORE_PQ_PLUGIN), c.plugins.contains_key(super::server::CORE_LIGHT_PLUGIN))).unwrap_or_default();
     let (peers, accepted) = match peer.get_peers().await {
         Ok(list) => (list.iter().filter(|p| p.port as u16 == port).map(|p| p.ip.clone()).collect(), list.into_iter().map(|p| p.ip).collect()),
         Err(_) => (Vec::new(), Vec::new()),
     };
-    Some(Probe { latency, height, version, pq, peers, accepted })
+    Some(Probe { latency, height, version, pq, light, peers, accepted })
 }
 
 #[cfg(test)]
@@ -441,5 +457,16 @@ mod tests {
         t.record_success("slow", Duration::from_millis(20), Some(100));
         assert_eq!(t.best(3).len(), 3);
         assert_eq!(t.best_for_blocks(3).len(), 2);
+    }
+
+    #[test]
+    fn light_peers_serve_only_their_window_and_come_after_full_ones() {
+        let t = PeerTable::new(4001, ["full".to_string(), "light".to_string()]);
+        t.record_success("full", Duration::from_millis(300), Some(1_000_000));
+        t.record_success("light", Duration::from_millis(5), Some(1_000_000));
+        t.set_version("light", "3.8.2", true, true);
+        assert_eq!(t.best_for_blocks_from(2, 1), vec!["full".to_string()], "syncing from genesis: never a light peer");
+        assert_eq!(t.best_for_blocks_from(2, 999_000), vec!["full".to_string(), "light".to_string()], "near the tip: full first");
+        assert_eq!(t.best_for_blocks(1), vec!["light".to_string()], "tip following is unchanged");
     }
 }
