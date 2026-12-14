@@ -715,6 +715,17 @@ impl Cold {
         Ok(())
     }
 
+    /// Records deleted from the main tree count toward the automatic rebuild (sled never shortens its file in place).
+    pub(super) fn note_removed(&self, main: &sled::Tree, n: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let _writer = lock(&self.write_lock);
+        let mut m = self.next_manifest();
+        m.moved_since_rebuild += n;
+        self.commit(main, m)
+    }
+
     pub(super) fn manifest_key() -> &'static [u8] {
         KEY_COLD
     }

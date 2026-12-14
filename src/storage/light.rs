@@ -174,6 +174,46 @@ impl Storage {
         Ok(Some((k, first)))
     }
 
+    /// Light node: delete round snapshots (`rd:`) and missed-slot records (`mb:`) of heights below the pruned floor —
+    /// the bulk of the main database on mainnet (~2 KB per round since genesis). Rounds stay from two before the round
+    /// of the first kept block; missed totals (`ms:`) are kept. The deletions count toward the automatic main-database
+    /// rebuild at the next start (that is when the file shrinks). Returns the records deleted.
+    pub fn light_prune_state(&self) -> Result<u64> {
+        let Some(c) = &self.cold else { return Ok(0) };
+        let floor = c.manifest().pruned_below;
+        if c.light_keep.load(Ordering::Relaxed) == 0 || floor == 0 {
+            return Ok(0);
+        }
+        let n = u64::from(self.network.milestone(floor).active_delegates).max(1);
+        let keep_round = crate::delegate::round::round_info(floor, n).round.saturating_sub(2);
+        let mut deleted = 0u64;
+        for (prefix, below) in [(PREFIX_ROUND, keep_round), (PREFIX_MISSED_AT, floor)] {
+            loop {
+                let mut batch = sled::Batch::default();
+                let mut n = 0u64;
+                for item in self.tree.scan_prefix(prefix) {
+                    let (k, _) = item?;
+                    let at = k.get(prefix.len()..).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes).unwrap_or(u64::MAX);
+                    if at >= below || n >= 10_000 {
+                        break;
+                    }
+                    batch.remove(k);
+                    n += 1;
+                }
+                if n == 0 {
+                    break;
+                }
+                self.tree.apply_batch(batch)?;
+                deleted += n;
+            }
+        }
+        if deleted > 0 {
+            c.note_removed(&self.tree, deleted)?;
+            tracing::info!(records = deleted, keep_from_round = keep_round, "light node: old round snapshots and missed-slot records deleted (the main database shrinks at the next start)");
+        }
+        Ok(deleted)
+    }
+
     pub fn light_due(&self) -> bool {
         self.cold.as_ref().is_some_and(|c| matches!(self.light_target(c), Ok(Some(_))))
     }

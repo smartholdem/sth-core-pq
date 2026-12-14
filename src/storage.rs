@@ -34,8 +34,10 @@ use std::path::Path;
 mod cold;
 mod history;
 mod light;
+mod stats;
 pub use cold::{ColdOptions, ColdStatus};
 pub use light::{LightStatus, LIGHT_MIN_KEEP};
+pub use stats::{DbStats, PrefixStat};
 pub use history::{HistoryOptions, HistoryStatus, HOT_TX_WINDOW};
 
 const PREFIX_BLOCK: &[u8] = b"b:";
@@ -111,6 +113,12 @@ pub struct FinalityCert {
 const KEY_VOTE_INDEX: &[u8] = b"meta:vote_index";
 /// Blocks that can be rolled back (undo records kept) once undo logging is on.
 pub const UNDO_DEPTH: u64 = 1_000;
+/// SHIP-35 certificates kept below the latest one (twice the rollback window; only the latest is ever read).
+pub const FINALITY_KEEP: u64 = 2 * UNDO_DEPTH;
+/// Old certificates are deleted once this many piled up beyond `FINALITY_KEEP` (one batch run, not per block).
+const FINALITY_PRUNE_STEP: u64 = 1_000;
+/// Deletions per sled batch.
+const PRUNE_BATCH: usize = 10_000;
 const KEY_LAST_HEIGHT: &[u8] = b"meta:last_height";
 /// Total number of indexed transactions (`tl:` entries), kept in the same sled transaction as the blocks.
 const KEY_TX_COUNT: &[u8] = b"meta:tx_count";
@@ -1623,6 +1631,43 @@ impl Storage {
         let mut out: Vec<String> = self.equivocations()?.into_iter().filter(|p| p.banned_until_round > round).map(|p| p.public_key).collect();
         out.dedup();
         Ok(out)
+    }
+
+    /// Delete SHIP-35 certificates more than `FINALITY_KEEP` heights below the latest one (every node). Nothing reads
+    /// them: finality and rollback use only the latest certificate, and a rollback never reaches `UNDO_DEPTH`.
+    /// Runs in batches, only when ≥ `FINALITY_PRUNE_STEP` certificates are due; deletions count toward the automatic
+    /// main-database rebuild (the file shrinks at the next start). Returns the certificates deleted.
+    pub fn prune_finality_certs(&self) -> Result<u64> {
+        let height_of = |k: &[u8]| k.get(PREFIX_FINALITY.len()..).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes);
+        let Some(latest) = self.tree.scan_prefix(PREFIX_FINALITY).keys().next_back().transpose()?.and_then(|k| height_of(&k)) else { return Ok(0) };
+        let below = latest.saturating_sub(FINALITY_KEEP);
+        let Some(oldest) = self.tree.scan_prefix(PREFIX_FINALITY).keys().next().transpose()?.and_then(|k| height_of(&k)) else { return Ok(0) };
+        if oldest + FINALITY_PRUNE_STEP > below {
+            return Ok(0);
+        }
+        let mut deleted = 0u64;
+        loop {
+            let mut batch = sled::Batch::default();
+            let mut n = 0usize;
+            for k in self.tree.scan_prefix(PREFIX_FINALITY).keys() {
+                let k = k?;
+                if height_of(&k).is_none_or(|h| h >= below) || n >= PRUNE_BATCH {
+                    break;
+                }
+                batch.remove(k);
+                n += 1;
+            }
+            if n == 0 {
+                break;
+            }
+            self.tree.apply_batch(batch)?;
+            deleted += n as u64;
+        }
+        if let Some(c) = &self.cold {
+            c.note_removed(&self.tree, deleted)?;
+        }
+        tracing::info!(certificates = deleted, kept_from = below, latest, "old finality certificates deleted (the main database shrinks at the next start)");
+        Ok(deleted)
     }
 
     /// Highest certificate held by this node (`fc:` keys are big-endian heights).

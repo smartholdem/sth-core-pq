@@ -104,6 +104,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Main database usage: records and bytes per kind of data (key prefix). Read-only; stop the node first.
+    DbStats {
+        #[arg(long)]
+        json: bool,
+    },
     /// Catch up with the network over the legacy REST API (temporary bootstrap; resumable).
     Sync {
         /// Comma-separated node URLs (default: node0..node5.smartholdem.io).
@@ -512,6 +517,23 @@ async fn async_main() -> anyhow::Result<()> {
             if let Some(e) = c.last_error.iter().chain(s.last_error.iter()).next() {
                 println!("last error:     {e}");
             }
+        }
+        Command::DbStats { json } => {
+            let storage = Storage::open_full(&db_path, network, base_cfg.storage_options(false))?;
+            let s = storage.db_stats(|n| eprintln!("  {n} records scanned"))?;
+            if json {
+                println!("{}", serde_json::to_string(&s)?);
+                return Ok(());
+            }
+            let mb = |b: u64| b as f64 / 1_048_576.0;
+            println!("main database: {:.1} MB on disk (sled, compressed, incl. free space) · {:.1} MB of data before compression · {} records", mb(s.file_bytes), mb(s.data_bytes), s.records);
+            println!("{:<22} {:>12} {:>10} {:>10} {:>6}  what", "prefix", "records", "keys MB", "values MB", "share");
+            for p in &s.prefixes {
+                let name = if p.tree == "chain" { p.prefix.clone() } else { format!("{}/{}", p.tree, p.prefix) };
+                let share = 100.0 * (p.key_bytes + p.value_bytes) as f64 / s.data_bytes.max(1) as f64;
+                println!("{:<22} {:>12} {:>10.1} {:>10.1} {:>5.1}%  {}", name, p.records, mb(p.key_bytes), mb(p.value_bytes), share, p.what);
+            }
+            println!("cold store (flat files) is not included: see `sth-core history`");
         }
         Command::Rollback { to } => {
             let storage = Storage::open(&db_path, network)?;

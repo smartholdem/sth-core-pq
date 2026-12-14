@@ -472,6 +472,12 @@ fn spawn_history_archiver(storage: Arc<Storage>) {
                     }
                 }
             }
+            if let Err(e) = storage.prune_finality_certs() {
+                tracing::warn!(error = %e, "finality certificate cleanup skipped");
+            }
+            if let Err(e) = storage.light_prune_state() {
+                tracing::warn!(error = %e, "light node: old round cleanup skipped");
+            }
             std::thread::sleep(Duration::from_secs(30));
         }
     });
