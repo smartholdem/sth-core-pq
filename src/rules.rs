@@ -62,7 +62,7 @@ pub fn check_sobj_format(tx: &Transaction, ms: &crate::config::Milestone) -> Res
     if tx.amount != 0 {
         return Err("SmartObject: amount must be 0".into());
     }
-    let fee = ms.sobj_fee(e.type_, e.action).ok_or_else(|| format!("SmartObject: unknown action {}", e.action))? + tx.pq_surcharge(ms.pq.fee_per_byte);
+    let fee = ms.pq_fee(tx, ms.sobj_fee(e.type_, e.action).ok_or_else(|| format!("SmartObject: unknown action {}", e.action))?);
     if tx.fee != fee {
         return Err(format!("StaticFeeMismatchError: sObject fee must be exactly {fee}"));
     }
@@ -359,7 +359,7 @@ pub fn check_token_format(tx: &Transaction, ms: &crate::config::Milestone) -> Re
             f.burn
         }
     };
-    let expected_fee = expected_fee + tx.pq_surcharge(ms.pq.fee_per_byte);
+    let expected_fee = ms.pq_fee(tx, expected_fee);
     if tx.fee != expected_fee {
         return Err(format!("StaticFeeMismatchError: token fee must be exactly {expected_fee} (milestone tokenFees), transaction pays {} — the forging node runs other tokenFees / core version", tx.fee));
     }
@@ -597,9 +597,9 @@ pub fn check_pq_format(tx: &Transaction, ms: &crate::config::Milestone) -> Resul
     }
     // core types: static fee of the type + surcharge (sObject / token types check their exact fee + surcharge themselves)
     if tx.type_group == crate::models::TYPE_GROUP_CORE {
-        let min = ms.static_fee_for_type(tx.type_) + tx.pq_surcharge(ms.pq.fee_per_byte);
+        let min = ms.pq_fee(tx, ms.static_fee_for_type(tx.type_));
         if tx.fee < min {
-            return Err(format!("ERR_PQ_FEE: version 3 fee must be at least static fee + PQ surcharge = {min}"));
+            return Err(format!("ERR_PQ_FEE: version 3 fee must be at least max(static fee, pq.extraFee) + PQ surcharge = {min}"));
         }
     }
     Ok(())

@@ -72,7 +72,7 @@
         "minCoreVersion": "0.30.4"
     },
     {
-        "height": 12910000,
+        "height": 12920000,
         "tokenMarket": {
             "pricePerToken": true
         },
@@ -80,10 +80,9 @@
             "tickerRegister": "50000000000"
         },
         "tokenHandoverFix": true,
-        "minCoreVersion": "0.31.0"
-    },
-    {
-        "height": 12920000,
+        "pq": {
+            "extraFee": 500000000
+        },
         "nft": {
             "enabled": true,
             "mintFee": 1000000000,

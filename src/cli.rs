@@ -36,6 +36,8 @@ pub struct ChainParams {
     /// Quantum Shield stage B: v3 accepted, surcharge per byte of second-signature blocks.
     pub pq_active: bool,
     pub pq_fee_per_byte: u64,
+    /// `pq.extraFee`: minimum base fee of every v3 transaction (surcharge on top).
+    pub pq_extra_fee: Option<u64>,
     /// `tokenMarket.pricePerToken`: token-sell sends TokenSellV2 (price per whole token, fractional STH allowed).
     pub price_per_token: bool,
     /// `sobjFees.tickerRegister`: registration fee of a type-5 (ticker) sObject.
@@ -72,6 +74,7 @@ impl ChainParams {
             second_signature_fee: num(&c["fees"]["staticFees"]["secondSignature"]),
             pq_active: v["pq"]["active"] == true,
             pq_fee_per_byte: num(&v["pq"]["feePerByte"]),
+            pq_extra_fee: v["pq"]["extraFee"].as_str().and_then(|s| s.parse().ok()).or_else(|| v["pq"]["extraFee"].as_u64()),
             price_per_token: c["tokenMarket"]["pricePerToken"] == true,
             nft_fees: (num(&c["nft"]["fees"]["mint"]), num(&c["nft"]["fees"]["transfer"]), num(&c["nft"]["fees"]["burn"])),
             nft_market_fees: (num(&c["nft"]["fees"]["sell"]), num(&c["nft"]["fees"]["buy"]), num(&c["nft"]["fees"]["cancel"])),
@@ -562,6 +565,18 @@ fn pq_block(s: &SecondSigner, m2: &[u8; 32]) -> Result<Vec<PqSignatureBlock>> {
 }
 
 /// First signature + second signature (legacy v2 or v3 blocks with the PQ surcharge added to the fee).
+/// Fee breakdown of a v3 transaction: normal price, `pq.extraFee` minimum, byte surcharge, total.
+fn print_pq_fee(normal: u64, extra: Option<u64>, tx: &Transaction, fee_per_byte: u64) {
+    let surcharge = tx.pq_surcharge(fee_per_byte);
+    println!("fee     normal price   {} STH", coins_str(normal));
+    match extra {
+        Some(e) => println!("        PQ minimum     {} STH (pq.extraFee) → base {} STH", coins_str(e), coins_str(normal.max(e))),
+        None => println!("        PQ minimum     — (pq.extraFee not active at this height)"),
+    }
+    println!("        PQ surcharge   {} STH ({} B × {fee_per_byte})", coins_str(surcharge), surcharge / fee_per_byte.max(1));
+    println!("        total          {} STH · version 3 (Quantum Shield)", coins_str(tx.fee));
+}
+
 fn sign_with_second(mut t: Transaction, keys: &KeyPair, second: &SecondSigner, fee_per_byte: u64) -> Result<Transaction> {
     match second {
         SecondSigner::None => return sign(t, keys),
@@ -607,7 +622,7 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             let height = match height { Some(r) => r.json::<Value>().await.ok().and_then(|v| v["data"]["now"].as_u64()).unwrap_or(0), None => 0 };
             let ms = network.milestone(height + 1);
             let dynamic_fees = cfg.mempool.dynamic_fees.enabled.then(|| cfg.mempool.dynamic_fees.clone());
-            (api, ChainParams { nft_fees: (ms.nft.mint_fee, ms.nft.transfer_fee, ms.nft.burn_fee), nft_market_fees: (ms.nft.sell_fee, ms.nft.buy_fee, ms.nft.cancel_fee), pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, price_per_token: ms.token_market.price_per_token, sobj_ticker_register_fee: ms.sobj_fees.ticker_register, dynamic_fees })
+            (api, ChainParams { nft_fees: (ms.nft.mint_fee, ms.nft.transfer_fee, ms.nft.burn_fee), nft_market_fees: (ms.nft.sell_fee, ms.nft.buy_fee, ms.nft.cancel_fee), pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, pq_extra_fee: ms.pq.extra_fee, price_per_token: ms.token_market.price_per_token, sobj_ticker_register_fee: ms.sobj_fees.ticker_register, dynamic_fees })
         }
         ChainSource::Api(api) => {
             let api = args.api.clone().unwrap_or_else(|| api.clone()).trim_end_matches('/').to_string();
@@ -818,7 +833,7 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             } else if per_token % scale == 0 {
                 (token::SELL, per_token / scale, 1)
             } else {
-                bail!("--price {price} STH is not divisible into whole smartoshi per unit at {dec} decimals (use a multiple of {} STH); fractional prices need milestone tokenMarket.pricePerToken (mainnet from height 12950000, core 0.28.0)", scale as f64 / 1e8);
+                bail!("--price {price} STH is not divisible into whole smartoshi per unit at {dec} decimals (use a multiple of {} STH); fractional prices need milestone tokenMarket.pricePerToken (mainnet from height 12920000)", scale as f64 / 1e8);
             };
             let total = (amount_u as u128 * wire_price as u128).div_ceil(unit as u128);
             println!("ask     {amount} {} × {price} STH = {} STH total", ticker.to_uppercase(), total as f64 / 1e8);
@@ -934,6 +949,7 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
     // SHIP-41: core v2 transactions pay the node's dynamic minimum (size-based) instead of the static fee
     // v3 (PQ-signed) core transactions pay the static fee + PQ surcharge (rules::check_pq_format), never the dynamic one
     let core_v2 = body["typeGroup"] == 1 && body["version"] == 2 && !matches!(signer, SecondSigner::Register { .. } | SecondSigner::Pq(..));
+    let mut pq_preview = None;
     if let Some(fee) = &args.fee {
         if body["typeGroup"] != 1 {
             bail!("--fee applies to core transactions only; sObject and token fees are fixed by the chain");
@@ -950,6 +966,10 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
         let addon = df.addon(type_name);
         println!("fee     {} STH (dynamic, SHIP-41: ({addon} + {bytes} B) × {} → min {} STH, rounded up)", coins_str(fee), df.min_fee_pool.max(df.min_fee_broadcast), coins_str(df.min_fee(type_name, bytes, df.min_fee_pool.max(df.min_fee_broadcast))));
         body["fee"] = json!(fee.to_string());
+    } else if matches!(signer, SecondSigner::Pq(..) | SecondSigner::Register { .. }) {
+        let normal: u64 = body["fee"].as_str().and_then(|f| f.parse().ok()).unwrap_or(0);
+        pq_preview = Some(normal);
+        body["fee"] = json!(normal.max(ms.pq_extra_fee.unwrap_or(0)).to_string());
     } else if core_v2 {
         println!("fee     {} STH (static — node runs without dynamic fees)", coins_str(body["fee"].as_str().and_then(|f| f.parse().ok()).unwrap_or(0)));
     }
@@ -958,7 +978,9 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
         let mut b = body.clone();
         b["nonce"] = json!(nonce.to_string());
         let tx = sign_with_second(serde_json::from_value(b)?, &ctx.keys, &signer, ms.pq_fee_per_byte)?;
-        if tx.is_pq() {
+        if let (0, Some(normal)) = (attempt, pq_preview) {
+            print_pq_fee(normal, ms.pq_extra_fee, &tx, ms.pq_fee_per_byte);
+        } else if tx.is_pq() {
             println!("version 3 (Quantum Shield) · fee {} incl. PQ surcharge", tx.fee);
         }
         println!("tx id   {}", tx.id.as_deref().unwrap_or("?"));

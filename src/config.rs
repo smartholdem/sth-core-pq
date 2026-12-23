@@ -216,6 +216,9 @@ pub struct PqParams {
     /// Blocks after `blocks` activation during which version-0 blocks (delegates without a PQ key) are still accepted.
     #[serde(default = "default_pq_blocks_grace")]
     pub blocks_grace: u64,
+    /// Minimum base fee of every v3 (PQ-signed) transaction: max(normal fee, extraFee) + surcharge.
+    #[serde(default)]
+    pub extra_fee: Option<u64>,
 }
 
 fn default_pq_blocks_grace() -> u64 {
@@ -229,7 +232,7 @@ fn default_pq_commitment_grace() -> u64 {
 }
 impl Default for PqParams {
     fn default() -> Self {
-        Self { active: false, fee_per_byte: default_pq_fee_per_byte(), commitment_grace: default_pq_commitment_grace(), blocks: false, blocks_grace: default_pq_blocks_grace() }
+        Self { active: false, fee_per_byte: default_pq_fee_per_byte(), commitment_grace: default_pq_commitment_grace(), blocks: false, blocks_grace: default_pq_blocks_grace(), extra_fee: None }
     }
 }
 
@@ -424,6 +427,14 @@ impl Milestone {
     /// Static fee of a core transaction type id (0 for unknown types).
     pub fn static_fee_for_type(&self, type_: u16) -> u64 {
         FEE_NAMES.iter().find(|(_, t)| *t == type_).map(|(name, _)| self.static_fee(name)).unwrap_or(0)
+    }
+
+    /// Fee a transaction owes for a type whose normal fee is `normal`: v3 pays max(normal, `pq.extraFee`) + PQ surcharge.
+    pub fn pq_fee(&self, tx: &crate::models::Transaction, normal: u64) -> u64 {
+        if !tx.is_pq() {
+            return normal;
+        }
+        normal.max(self.pq.extra_fee.unwrap_or(0)) + tx.pq_surcharge(self.pq.fee_per_byte)
     }
 }
 
@@ -843,20 +854,21 @@ mod tests {
         assert_eq!(m.min_core_version, "0.25.50");
         assert!(!m.pq.active && !m.pq.blocks && !m.finality.active && !m.masternodes.enabled);
         assert!(!m.token_market.price_per_token);
-        assert!(!n.milestone(12_949_999).token_market.price_per_token);
-        let v2 = n.milestone(12_950_000);
+        assert!(!n.milestone(12_919_999).token_market.price_per_token);
+        let v2 = n.milestone(12_920_000);
         assert!(v2.token_market.price_per_token && v2.token_market.enabled && v2.tokens);
         assert_eq!((v2.token_market.max_open_orders, v2.min_core_version.as_str()), (64, "0.31.0"));
-        assert!(v2.token_handover_fix && !n.milestone(12_949_999).token_handover_fix);
-        // SHIP-26: NFT from 13 300 000, core 0.31.0
-        assert!(!n.milestone(13_299_999).nft.enabled);
-        let nft = n.milestone(13_300_000);
+        assert!(v2.token_handover_fix && !n.milestone(12_919_999).token_handover_fix);
+        // SHIP-26: NFT from 12 920 000, core 0.31.0; every PQ transaction pays at least 5 STH + surcharge from there
+        assert!(!n.milestone(12_919_999).nft.enabled);
+        let nft = n.milestone(12_920_000);
         assert!(nft.nft.enabled && nft.tokens && nft.token_market.price_per_token);
         assert_eq!((nft.nft.mint_fee, nft.nft.transfer_fee, nft.nft.burn_fee, nft.min_core_version.as_str()), (1_000_000_000, 10_000_000, 10_000_000, "0.31.0"));
         assert_eq!((nft.nft.max_supply, nft.nft.max_mint_per_tx, nft.nft.max_mint_per_block, nft.nft.max_per_wallet, nft.nft.pool_max_pending), (10_000, 50, 100, 10_000, 500));
         assert_eq!((nft.nft.market, nft.nft.sell_fee, nft.nft.buy_fee, nft.nft.cancel_fee), (true, 100_000_000, 10_000_000, 10_000_000));
         assert!(v2.pq.active);
-        assert_eq!(n.milestone(12_949_999).sobj_fee(5, 0), Some(5_000_000_000));
+        assert_eq!((n.milestone(12_919_999).pq.extra_fee, nft.pq.extra_fee, nft.pq.fee_per_byte), (None, Some(500_000_000), 10_000));
+        assert_eq!(n.milestone(12_919_999).sobj_fee(5, 0), Some(5_000_000_000));
         assert_eq!(v2.sobj_fee(5, 0), Some(50_000_000_000));
         assert_eq!(v2.sobj_fee(7, 0), Some(5_000_000_000));
         assert_eq!(v2.sobj_fee(5, 1), Some(500_000_000));

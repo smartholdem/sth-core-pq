@@ -26,7 +26,7 @@ const SURCHARGE_LEGACY: u64 = FEE_PER_BYTE * (3 + 64);
 fn network_pq(at: u64) -> Network {
     let mut list: Vec<serde_json::Value> = serde_json::from_str(MAINNET_MILESTONES_JSON).unwrap();
     list[0]["aip11"] = serde_json::json!(true);
-    list.push(serde_json::json!({ "height": at, "pq": { "active": true, "feePerByte": FEE_PER_BYTE, "commitmentGrace": 3 } }));
+    list.push(serde_json::json!({ "height": at, "pq": { "active": true, "feePerByte": FEE_PER_BYTE, "commitmentGrace": 3, "extraFee": null } }));
     Network::from_json(MAINNET_NETWORK_JSON, &serde_json::to_string(&list).unwrap(), MAINNET_EXCEPTIONS_JSON, MAINNET_GENESIS_GZ).unwrap()
 }
 
@@ -360,4 +360,31 @@ async fn mempool_byte_budget_limits_heavy_v3_transactions() {
     assert_eq!(pool.bytes(), 0);
     let (_, errors) = pool.add_many(vec![t2]).await;
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Mainnet `pq.extraFee` (from the NFT milestone 12 920 000): every v3 transaction pays max(normal fee, 5 STH) + surcharge
+/// — transfer and vote 5,2423 STH, types already above 5 STH keep their price; before that height the normal fee is enough.
+#[test]
+fn pq_extra_fee_applies_to_every_v3_type_with_the_nft_milestone() {
+    let n = Network::mainnet();
+    let (alice, bob) = (KeyPair::from_passphrase("alice").unwrap(), KeyPair::from_passphrase("bob").unwrap());
+    let pqk = PqKeyPair::from_passphrase("alice pq");
+    let pq = |t: Transaction| sign(t, &alice, &[Second::Pq(&pqk)]);
+    let check = |h: u64, t: &Transaction| sth_core::rules::check_pq_format(t, n.milestone(h));
+    let (old, new) = (100_000_000 + SURCHARGE_PQ, 500_000_000 + SURCHARGE_PQ);
+    let pq_transfer = |fee: u64| pq(transfer(&alice, 1, 3, &bob.address(63).unwrap(), fee));
+    assert!(check(12_919_999, &pq_transfer(old)).is_ok());
+    let e = check(12_920_000, &pq_transfer(old)).unwrap_err();
+    assert!(e.contains("ERR_PQ_FEE") && e.contains(&new.to_string()), "{e}");
+    assert!(check(12_920_000, &pq_transfer(new)).is_ok());
+    let vote = |fee: u64| pq(tx(&alice, 1, 3, serde_json::json!({ "type": 3, "fee": fee.to_string(), "asset": { "votes": ["+02cbaafb2375da3fa2cce20c5a920f5544afdee90e0d36136631b434240778eadb"] } })));
+    assert!(check(12_920_000, &vote(old)).is_err() && check(12_920_000, &vote(new)).is_ok(), "vote: 5 STH + surcharge");
+    // exact-fee types: sObject register (ticker 500 STH stays), NFT / token fees below 5 STH are lifted to 5 STH
+    let ms = n.milestone(12_920_000);
+    let probe = pq_transfer(new);
+    assert_eq!(ms.pq_fee(&probe, 10_000_000), new, "0,1 STH type → 5 STH + surcharge");
+    assert_eq!(ms.pq_fee(&probe, 50_000_000_000), 50_000_000_000 + SURCHARGE_PQ, "500 STH ticker keeps its price");
+    let v2 = transfer(&alice, 1, 2, &bob.address(63).unwrap(), 10_000_000);
+    assert_eq!(ms.pq_fee(&v2, 10_000_000), 10_000_000, "v2 transactions are untouched");
+    assert_eq!(n.milestone(12_919_999).pq_fee(&probe, 10_000_000), 10_000_000 + SURCHARGE_PQ);
 }

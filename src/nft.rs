@@ -107,7 +107,7 @@ pub fn check_nft_format(tx: &Transaction, ms: &Milestone) -> Result<NftAsset, St
             ms.nft.burn_fee
         }
     };
-    let fee = fee + tx.pq_surcharge(ms.pq.fee_per_byte);
+    let fee = ms.pq_fee(tx, fee);
     if tx.fee != fee {
         return Err(format!("StaticFeeMismatchError: NFT fee must be exactly {fee} (milestone nft), transaction pays {}", tx.fee));
     }

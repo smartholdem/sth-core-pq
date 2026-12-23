@@ -69,7 +69,7 @@ pub async fn configuration(State(st): State<Shared>) -> ApiResult {
     Ok(Json(json!({ "data": {
         "core": { "version": env!("CARGO_PKG_VERSION"), "implementation": "sth-core-pq" },
         "quantumShield": { "stage": if m.pq.blocks { "C" } else if m.pq.active { "B" } else { "A" }, "algorithms": [crate::crypto::pq::ALG_ML_DSA_44], "commitmentPrefix": crate::crypto::pq::COMMITMENT_PREFIX, "activation": st.network.pq_activation_height() },
-        "pq": { "active": m.pq.active, "activation": st.network.pq_activation_height(), "algorithms": if m.pq.active { vec![crate::crypto::pq::ALG_ML_DSA_44] } else { vec![] }, "feePerByte": m.pq.fee_per_byte.to_string(), "commitmentGrace": m.pq.commitment_grace, "publicKeyBytes": crate::crypto::pq::PK_LEN, "signatureBytes": crate::crypto::pq::SIG_LEN,
+        "pq": { "active": m.pq.active, "activation": st.network.pq_activation_height(), "algorithms": if m.pq.active { vec![crate::crypto::pq::ALG_ML_DSA_44] } else { vec![] }, "feePerByte": m.pq.fee_per_byte.to_string(), "extraFee": m.pq.extra_fee.map(|f| f.to_string()), "commitmentGrace": m.pq.commitment_grace, "publicKeyBytes": crate::crypto::pq::PK_LEN, "signatureBytes": crate::crypto::pq::SIG_LEN,
             "blocks": m.pq.blocks, "blocksActivation": st.network.pq_blocks_activation_height(), "blocksGrace": m.pq.blocks_grace, "blockVersion": if m.pq.blocks { crate::models::BLOCK_VERSION_PQ } else { m.block_version() } },
         "finality": { "hard": m.finality.active, "quorum": m.finality_quorum(), "activeDelegates": m.active_delegates, "finalizedHeight": st.storage.latest_finality_cert()?.map(|c| c.height).unwrap_or(0) },
         "nethash": st.network.nethash,
