@@ -78,9 +78,12 @@ pub struct RunFlags {
 }
 
 impl NodeContext {
-    pub async fn open(config: NodeConfig) -> Result<Self> {
+    pub async fn open(mut config: NodeConfig) -> Result<Self> {
         config.validate()?;
         let network = config.load_network()?;
+        if network.name == "mainnet" {
+            crate::remote_lists::apply(&mut config, network.pubkey_hash).await;
+        }
         {
             let label = crate::alerts::node_label(&config, &network.name);
             crate::alerts::init(&config.alerts, label);
@@ -88,7 +91,18 @@ impl NodeContext {
                 tracing::info!(telegram = !config.alerts.telegram_chat_id.is_empty(), webhook = !config.alerts.webhook_url.is_empty(), "operator alerts enabled");
             }
         }
-        let storage = Arc::new(Storage::open_full(Path::new(&config.db_path), network.clone(), config.storage_options(true))?);
+        let db_path = Path::new(&config.db_path);
+        let mut storage = Storage::open_full(db_path, network.clone(), config.storage_options(true))?;
+        // empty chain (first start, or a database only created by a CLI command) → install the ready data snapshot
+        if !config.sync.bootstrap_data.trim().is_empty() && storage.get_last_height()? == 0 {
+            drop(storage);
+            let installed = crate::data_snapshot::bootstrap(&config.sync.bootstrap_data, db_path, Path::new(&config.sync.snapshot_dir), false).await?;
+            storage = Storage::open_full(db_path, network.clone(), config.storage_options(true))?;
+            if installed {
+                crate::data_snapshot::check_network(&storage, &network)?;
+            }
+        }
+        let storage = Arc::new(storage);
         storage.ensure_vote_index()?;
         let reward_address = config.reward_address()?;
         if let Some(a) = &reward_address {
@@ -126,6 +140,9 @@ impl NodeContext {
         let mut pinned = Vec::new();
         for s in &cfg.bootstrap {
             let (id, addr) = crate::p2p_iroh::addrbook::parse_bootstrap(s)?;
+            if id == secret.public() {
+                continue;
+            }
             bootstrap.push(id);
             if let Some(sock) = addr {
                 pinned.push(iroh::EndpointAddr::new(id).with_ip_addr(sock));

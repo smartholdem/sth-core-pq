@@ -272,6 +272,7 @@ pub fn generate(opts: &NewNetOptions, out: &Path) -> Result<NewNet> {
     cfg.api.page_metrics = true;
     cfg.api.metrics_listen = format!("0.0.0.0:{}", opts.metrics_port);
     cfg.sync.bootstrap_snapshot = String::new();
+    cfg.sync.bootstrap_data = String::new();
     cfg.sync.rest_nodes = Vec::new();
     cfg.sync.fast_import = false;
     cfg.p2p.legacy_port = opts.p2p_port;

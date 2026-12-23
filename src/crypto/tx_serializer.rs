@@ -69,6 +69,9 @@ fn serialize_type_payload(tx: &Transaction, w: &mut ByteWriter) -> Result<()> {
         match tx.type_ {
             token::INIT => {
                 w.u8(a.decimals.unwrap_or(0)).u8(a.flags.unwrap_or(0)).u64_le(a.initial_supply.unwrap_or(0)).u64_le(a.supply_cap.unwrap_or(0));
+                if a.flags.unwrap_or(0) & token::FLAG_NFT != 0 {
+                    w.u16_le(a.royalty_bps.unwrap_or(0));
+                }
             }
             token::TRANSFER => {
                 let items = a.transfers.unwrap_or_default();
@@ -114,6 +117,44 @@ fn serialize_type_payload(tx: &Transaction, w: &mut ByteWriter) -> Result<()> {
             }
             _ => {
                 w.u64_le(a.amount.unwrap_or(0));
+            }
+        }
+        return Ok(());
+    }
+    if tx.is_nft() {
+        use crate::models::nft;
+        let a = tx.nft_asset().ok_or_else(|| Error::Serialization("missing nft asset".into()))?;
+        let id = hex::decode(&a.id).map_err(|e| Error::Serialization(format!("bad collection id: {e}")))?;
+        if id.len() != 32 {
+            return Err(Error::Serialization("collection id must be 32 bytes".into()));
+        }
+        w.bytes(&id);
+        let text = |s: &Option<String>| -> Result<Vec<u8>> {
+            let b = s.as_deref().unwrap_or("").as_bytes().to_vec();
+            if b.len() > 255 {
+                return Err(Error::Serialization("nft text field longer than 255 bytes".into()));
+            }
+            Ok(b)
+        };
+        let recipient = || a.recipient_id.as_deref().ok_or_else(|| Error::Serialization("missing recipientId".into()));
+        match tx.type_ {
+            nft::MINT => {
+                w.u16_le(a.count.unwrap_or(0));
+                write_address(w, recipient()?)?;
+                let uri = text(&a.uri)?;
+                w.u8(uri.len() as u8).bytes(&uri);
+            }
+            nft::TRANSFER => {
+                w.u32_le(a.serial.unwrap_or(0));
+                write_address(w, recipient()?)?;
+                let memo = text(&a.memo)?;
+                w.u8(memo.len() as u8).bytes(&memo);
+            }
+            nft::SELL | nft::BUY => {
+                w.u32_le(a.serial.unwrap_or(0)).u64_le(a.price.unwrap_or(0));
+            }
+            _ => {
+                w.u32_le(a.serial.unwrap_or(0));
             }
         }
         return Ok(());

@@ -40,6 +40,10 @@ pub struct ChainParams {
     pub price_per_token: bool,
     /// `sobjFees.tickerRegister`: registration fee of a type-5 (ticker) sObject.
     pub sobj_ticker_register_fee: u64,
+    /// SHIP-26 NFT fees: (mint per item, transfer, burn).
+    pub nft_fees: (u64, u64, u64),
+    /// SHIP-26 market fees: (sell, buy, cancel).
+    pub nft_market_fees: (u64, u64, u64),
     /// SHIP-41: the node's dynamic fee policy (`transactionPool.dynamicFees`) when enabled; None = static fees.
     pub dynamic_fees: Option<DynamicFeesConfig>,
 }
@@ -69,6 +73,8 @@ impl ChainParams {
             pq_active: v["pq"]["active"] == true,
             pq_fee_per_byte: num(&v["pq"]["feePerByte"]),
             price_per_token: c["tokenMarket"]["pricePerToken"] == true,
+            nft_fees: (num(&c["nft"]["fees"]["mint"]), num(&c["nft"]["fees"]["transfer"]), num(&c["nft"]["fees"]["burn"])),
+            nft_market_fees: (num(&c["nft"]["fees"]["sell"]), num(&c["nft"]["fees"]["buy"]), num(&c["nft"]["fees"]["cancel"])),
             sobj_ticker_register_fee: if c["sobjFees"]["tickerRegister"].is_null() { sobj::FEE_REGISTER } else { num(&c["sobjFees"]["tickerRegister"]) },
             dynamic_fees: {
                 let d = &v["transactionPool"]["dynamicFees"];
@@ -88,8 +94,8 @@ impl ChainParams {
 #[derive(Args)]
 pub struct TxArgs {
     /// Sender passphrase (or set STH_PASSPHRASE).
-    #[arg(long, env = "STH_PASSPHRASE", hide_env_values = true)]
-    passphrase: String,
+    #[arg(long, global = true, env = "STH_PASSPHRASE", hide_env_values = true)]
+    passphrase: Option<String>,
     /// node.yaml of this node — `sn-register` / `sn-update` read `p2p.iroh.secret_key_file` from it to derive the EndpointId.
     #[arg(long)]
     node_config: Option<PathBuf>,
@@ -98,17 +104,17 @@ pub struct TxArgs {
     api: Option<String>,
     /// Second passphrase: legacy second signature, or the ML-DSA key of a PQ-locked wallet (Quantum Shield). For
     /// `pq-register` this is the NEW PQ passphrase.
-    #[arg(long, env = "STH_SECOND_PASSPHRASE", hide_env_values = true)]
+    #[arg(long, global = true, env = "STH_SECOND_PASSPHRASE", hide_env_values = true)]
     second_passphrase: Option<String>,
     /// Explicit nonce (default: wallet nonce from the API + 1).
-    #[arg(long)]
+    #[arg(long, global = true)]
     nonce: Option<u64>,
     /// Print the signed transaction instead of posting it.
-    #[arg(long)]
+    #[arg(long, global = true)]
     dry_run: bool,
     /// Explicit fee in STH for core transactions (default: the node's dynamic minimum per SHIP-41 rounded up to 0.001 STH,
     /// or the static fee when the node runs with dynamic fees disabled).
-    #[arg(long)]
+    #[arg(long, global = true)]
     fee: Option<String>,
     #[command(subcommand)]
     cmd: TxCmd,
@@ -140,6 +146,9 @@ pub enum TxCmd {
     },
     /// Resign as a delegate (permanent: the username stays taken, the wallet never forges again).
     DelegateResign,
+    /// Legacy second signature (v2, type 1): register the secp256k1 key derived from --second-passphrase. One-time —
+    /// it cannot be changed later except by upgrading to a PQ key (`pq-register`).
+    SecondSignature,
     /// Quantum Shield: register (or rotate to) the ML-DSA-44 key derived from --second-passphrase (v3, needs milestone pq).
     PqRegister {
         /// Current second passphrase (legacy second signature or the PQ key being replaced) — proof of the old key.
@@ -293,6 +302,71 @@ pub enum TxCmd {
         #[arg(long)]
         order: String,
     },
+    /// SHIP-26: turn a ticker you own into an NFT collection (permanent). Fee: `tokenFees.init` (5000 STH, 50 % burned).
+    NftInit {
+        /// Ticker (type-5 sObject name, no hyphen) or its registration id.
+        #[arg(long)]
+        ticker: String,
+        /// Collection size, 1..=10000 serial numbers (a burn frees no room).
+        #[arg(long)]
+        cap: u32,
+        /// Royalty in basis points, 0..=500 (500 = 5 %); cannot be changed later.
+        #[arg(long, default_value_t = 0)]
+        royalty_bps: u16,
+        /// The same royalty in percent, 0..=5 with up to two decimals (`2.5` = 250 basis points).
+        #[arg(long, conflicts_with = "royalty_bps")]
+        royalty_percent: Option<String>,
+    },
+    /// SHIP-26: mint 1..=50 items to one address; serial numbers are assigned by the chain. Fee: 10 STH per item.
+    NftMint {
+        #[arg(long)]
+        collection: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value_t = 1)]
+        count: u16,
+        /// Own metadata pointer (https:// | ipfs:// | ntfry://), only with --count 1.
+        #[arg(long)]
+        uri: Option<String>,
+    },
+    /// SHIP-26: hand an item you hold to another address. Fee: 0.1 STH.
+    NftTransfer {
+        /// Item id, e.g. CAT-1.
+        #[arg(long)]
+        nft: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        memo: Option<String>,
+    },
+    /// SHIP-26: destroy an item you hold (permanent; the serial number is never issued again). Fee: 0.1 STH.
+    NftBurn {
+        /// Item id, e.g. CAT-1.
+        #[arg(long)]
+        nft: String,
+    },
+    /// SHIP-26 market: list an item you hold for sale. It cannot be transferred or burned until sold or withdrawn. Fee: 1 STH.
+    NftSell {
+        /// Item id, e.g. CAT-1.
+        #[arg(long)]
+        nft: String,
+        /// Asking price in STH (the buyer pays it plus the fee; the collection's royalty is taken from it).
+        #[arg(long)]
+        price: String,
+    },
+    /// SHIP-26 market: buy a listed item at its asking price. Fee: 0.1 STH.
+    NftBuy {
+        #[arg(long)]
+        nft: String,
+        /// Refuse to buy above this price in STH (default: the current asking price).
+        #[arg(long)]
+        max_price: Option<String>,
+    },
+    /// SHIP-26 market: withdraw your listing. Fee: 0.1 STH.
+    NftCancel {
+        #[arg(long)]
+        nft: String,
+    },
     /// Publish / update the on-chain manifest (name, description, website, SVG or PNG logo ≤ 8 KB). Fee: `tokenFees.meta` (mainnet 100 STH).
     TokenMeta {
         #[arg(long)]
@@ -335,6 +409,23 @@ impl Ctx {
         }
         let list = self.get(&format!("/api/sobj?type=5&name={}", key.to_uppercase())).await?;
         list.as_array().and_then(|a| a.first()).and_then(|e| e["id"].as_str()).map(str::to_string).ok_or_else(|| anyhow!("no type-5 sObject named {key} — register it first (obj-register --name {})", key.to_uppercase()))
+    }
+
+    /// Collection id by ticker or registration id.
+    async fn nft_collection(&self, key: &str) -> Result<String> {
+        let c = self.get(&format!("/api/nft/{key}")).await?;
+        c["id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("nft_not_found: {key} is not an NFT collection (nft-init first)"))
+    }
+
+    /// (collection id, serial) of a live item addressed as `CAT-1`.
+    async fn nft_item(&self, key: &str) -> Result<(String, u32)> {
+        let key = key.to_uppercase();
+        crate::nft::parse_nft_id(&key).ok_or_else(|| anyhow!("nft_id_invalid: expected TICKER-SERIAL, e.g. CAT-1"))?;
+        let i = self.get(&format!("/api/nft/{key}")).await?;
+        match (i["collectionId"].as_str(), i["serial"].as_u64()) {
+            (Some(id), Some(serial)) => Ok((id.to_string(), serial as u32)),
+            _ => bail!("nft_not_found: {key} does not exist (never minted or burned)"),
+        }
     }
 
     /// (id, decimals) of an initialized token.
@@ -516,7 +607,7 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             let height = match height { Some(r) => r.json::<Value>().await.ok().and_then(|v| v["data"]["now"].as_u64()).unwrap_or(0), None => 0 };
             let ms = network.milestone(height + 1);
             let dynamic_fees = cfg.mempool.dynamic_fees.enabled.then(|| cfg.mempool.dynamic_fees.clone());
-            (api, ChainParams { pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, price_per_token: ms.token_market.price_per_token, sobj_ticker_register_fee: ms.sobj_fees.ticker_register, dynamic_fees })
+            (api, ChainParams { nft_fees: (ms.nft.mint_fee, ms.nft.transfer_fee, ms.nft.burn_fee), nft_market_fees: (ms.nft.sell_fee, ms.nft.buy_fee, ms.nft.cancel_fee), pubkey_hash: network.pubkey_hash, transfer_fee: ms.static_fee("transfer"), vote_fee: ms.static_fee("vote"), delegate_registration_fee: ms.static_fee("delegateRegistration"), delegate_resignation_fee: ms.static_fee("delegateResignation"), second_signature_fee: ms.static_fee("secondSignature"), token_fees: ms.token_fees.clone(), blocktime: ms.blocktime as u64, pq_active: ms.pq.active, pq_fee_per_byte: ms.pq.fee_per_byte, price_per_token: ms.token_market.price_per_token, sobj_ticker_register_fee: ms.sobj_fees.ticker_register, dynamic_fees })
         }
         ChainSource::Api(api) => {
             let api = args.api.clone().unwrap_or_else(|| api.clone()).trim_end_matches('/').to_string();
@@ -524,7 +615,8 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             (api, params)
         }
     };
-    let keys = KeyPair::from_passphrase(&args.passphrase)?;
+    let passphrase = args.passphrase.clone().ok_or_else(|| anyhow!("pass --passphrase (or set STH_PASSPHRASE)"))?;
+    let keys = KeyPair::from_passphrase(&passphrase)?;
     let address = keys.address(params.pubkey_hash)?;
     let ctx = Ctx { api, http, keys, address };
     let ms = &params;
@@ -534,12 +626,12 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
     let set = |body: &mut Value, extra: Value| body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     // how the sender's second key is currently set up (decides v2 vs v3 and which proof blocks a registration needs)
     let wallet = ctx.get(&format!("/api/wallets/{}", ctx.address)).await?;
-    let legacy_second_pk = wallet["secondPublicKey"].as_str().map(str::to_string);
+    let legacy_second_pk = wallet["attributes"]["secondPublicKey"].as_str().or_else(|| wallet["secondPublicKey"].as_str()).map(str::to_string);
     let pq_locked = wallet["quantumShield"]["active"] == true;
     let pq_alg = wallet["quantumShield"]["algorithm"].as_u64().unwrap_or(1) as u8;
     let mut signer = SecondSigner::None;
     if let Some(sp) = &args.second_passphrase {
-        signer = if matches!(args.cmd, TxCmd::PqRegister { .. }) {
+        signer = if matches!(args.cmd, TxCmd::PqRegister { .. } | TxCmd::SecondSignature) {
             SecondSigner::None
         } else if pq_locked {
             SecondSigner::Pq(PqKeyPair::from_passphrase(sp), pq_alg)
@@ -552,6 +644,18 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
         bail!("wallet {} is protected by a second signature — pass --second-passphrase (or STH_SECOND_PASSPHRASE)", ctx.address);
     }
     match &args.cmd {
+        TxCmd::SecondSignature => {
+            if pq_locked || legacy_second_pk.is_some() {
+                bail!("wallet {} already has a second signature — it cannot be re-registered (only upgraded with pq-register)", ctx.address);
+            }
+            let sp = args.second_passphrase.as_deref().ok_or_else(|| anyhow!("second-signature needs --second-passphrase (the new second passphrase)"))?;
+            if *sp == passphrase {
+                bail!("the second passphrase must differ from the main passphrase");
+            }
+            let pk = KeyPair::from_passphrase(sp)?.public_key_hex();
+            println!("second  public key {pk}");
+            set(&mut body, json!({ "type": 1, "fee": ms.second_signature_fee.to_string(), "asset": { "signature": { "publicKey": pk } } }));
+        }
         TxCmd::PqRegister { old_second_passphrase } => {
             if !ms.pq_active {
                 bail!("Quantum Shield stage B is not active on this network (milestone pq.active)");
@@ -738,6 +842,73 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             let o = ctx.order(order).await?;
             set(&mut body, json!({ "typeGroup": 3, "type": token::CANCEL, "fee": ms.token_fees.cancel.to_string(), "asset": { "token": { "id": o["tokenId"], "orderId": o["orderId"] } } }));
         }
+        TxCmd::NftInit { ticker, cap, royalty_bps, royalty_percent } => {
+            if ticker.contains('-') {
+                bail!("nft_ticker_invalid: a collection ticker cannot contain a hyphen (items are addressed as TICKER-SERIAL)");
+            }
+            let max = crate::models::nft::MAX_ROYALTY_BPS;
+            let royalty_bps = match royalty_percent {
+                Some(p) => units(p.trim_end_matches('%'), 2).ok().filter(|b| *b <= max as u64).ok_or_else(|| anyhow!("nft_init_invalid: --royalty-percent must be 0..={} with at most two decimals, e.g. 2.5", max / 100))? as u16,
+                None => *royalty_bps,
+            };
+            if royalty_bps > max {
+                bail!("nft_init_invalid: --royalty-bps must be 0..={max}");
+            }
+            let id = ctx.sobj_id(ticker).await?;
+            println!("collection {} — {cap} items max, royalty {}.{:02} %, permanent", ticker.to_uppercase(), royalty_bps / 100, royalty_bps % 100);
+            set(&mut body, json!({ "typeGroup": 3, "type": token::INIT, "fee": ms.token_fees.init.to_string(), "asset": { "token": { "id": id, "decimals": 0, "flags": token::FLAG_NFT, "initialSupply": "0", "supplyCap": cap.to_string(), "royaltyBps": royalty_bps } } }));
+        }
+        TxCmd::NftMint { collection, to, count, uri } => {
+            let id = ctx.nft_collection(collection).await?;
+            if let Some(u) = uri {
+                if *count != 1 || !crate::nft::uri_ok(u) {
+                    bail!("nft_uri_invalid: --uri needs --count 1 and a https:// | ipfs:// | ntfry:// pointer of printable ASCII (max 255 bytes)");
+                }
+            }
+            let mut asset = json!({ "id": id, "count": count, "recipientId": to });
+            if let Some(u) = uri {
+                asset["uri"] = json!(u);
+            }
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::MINT, "fee": (ms.nft_fees.0 * *count as u64).to_string(), "asset": { "nft": asset } }));
+        }
+        TxCmd::NftTransfer { nft, to, memo } => {
+            let (id, serial) = ctx.nft_item(nft).await?;
+            let mut asset = json!({ "id": id, "serial": serial, "recipientId": to });
+            if let Some(m) = memo {
+                asset["memo"] = json!(m);
+            }
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::TRANSFER, "fee": ms.nft_fees.1.to_string(), "asset": { "nft": asset } }));
+        }
+        TxCmd::NftBurn { nft } => {
+            let (id, serial) = ctx.nft_item(nft).await?;
+            println!("burn    {} — permanent", nft.to_uppercase());
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::BURN, "fee": ms.nft_fees.2.to_string(), "asset": { "nft": { "id": id, "serial": serial } } }));
+        }
+        TxCmd::NftSell { nft, price } => {
+            let (id, serial) = ctx.nft_item(nft).await?;
+            let price = units(price, 8)?;
+            if price == 0 || price > crate::models::nft::MAX_PRICE {
+                bail!("nft_price_invalid: --price must be above 0 and at most 1 000 000 000 STH");
+            }
+            println!("listing {} for {} STH", nft.to_uppercase(), coins_str(price));
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::SELL, "fee": ms.nft_market_fees.0.to_string(), "asset": { "nft": { "id": id, "serial": serial, "price": price.to_string() } } }));
+        }
+        TxCmd::NftBuy { nft, max_price } => {
+            let item = ctx.get(&format!("/api/nft/{}", nft.to_uppercase())).await?;
+            let (Some(id), Some(serial)) = (item["collectionId"].as_str(), item["serial"].as_u64()) else { bail!("nft_not_found: {nft} does not exist (never minted or burned)") };
+            let Some(price) = item["price"].as_str().and_then(|p| p.parse::<u64>().ok()) else { bail!("nft_not_listed: {nft} is not for sale") };
+            if let Some(max) = max_price {
+                if price > units(max, 8)? {
+                    bail!("nft_price_mismatch: {nft} is listed for {} STH, above --max-price", coins_str(price));
+                }
+            }
+            println!("buying  {} for {} STH from {}", nft.to_uppercase(), coins_str(price), item["holder"].as_str().unwrap_or("?"));
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::BUY, "fee": ms.nft_market_fees.1.to_string(), "asset": { "nft": { "id": id, "serial": serial, "price": price.to_string() } } }));
+        }
+        TxCmd::NftCancel { nft } => {
+            let (id, serial) = ctx.nft_item(nft).await?;
+            set(&mut body, json!({ "typeGroup": crate::models::TYPE_GROUP_NFT, "type": crate::models::nft::CANCEL, "fee": ms.nft_market_fees.2.to_string(), "asset": { "nft": { "id": id, "serial": serial } } }));
+        }
         TxCmd::TokenMeta { ticker, name, description, website, logo } => {
             let (id, _) = ctx.token(ticker).await?;
             let mut meta = TokenMeta { name: name.clone(), description: description.clone(), website: website.clone(), logo_type: None, logo: None };
@@ -761,7 +932,8 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
     let mut nonce = match args.nonce { Some(n) => n, None => ctx.next_nonce().await? };
     println!("sender  {}", ctx.address);
     // SHIP-41: core v2 transactions pay the node's dynamic minimum (size-based) instead of the static fee
-    let core_v2 = body["typeGroup"] == 1 && body["version"] == 2 && !matches!(signer, SecondSigner::Register { .. });
+    // v3 (PQ-signed) core transactions pay the static fee + PQ surcharge (rules::check_pq_format), never the dynamic one
+    let core_v2 = body["typeGroup"] == 1 && body["version"] == 2 && !matches!(signer, SecondSigner::Register { .. } | SecondSigner::Pq(..));
     if let Some(fee) = &args.fee {
         if body["typeGroup"] != 1 {
             bail!("--fee applies to core transactions only; sObject and token fees are fixed by the chain");
@@ -808,11 +980,15 @@ pub async fn run(source: ChainSource, args: TxArgs) -> Result<()> {
             }
             _ => {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
-                bail!("transaction was not accepted by the node");
+                let why = resp["errors"].as_object().and_then(|e| e.values().next()).map(|e| format!(": {} — {}", e["type"].as_str().unwrap_or("?"), e["message"].as_str().unwrap_or("?"))).unwrap_or_default();
+                bail!("transaction was not accepted by the node{why}");
             }
         }
     }
     println!("accepted — included in the next block (≈ {} s)", ms.blocktime);
+    if matches!(args.cmd, TxCmd::SecondSignature) {
+        println!("next    every later transaction of {} needs --second-passphrase (or STH_SECOND_PASSPHRASE); losing it locks the funds", ctx.address);
+    }
     if let TxCmd::DelegateRegister { username } = &args.cmd {
         println!("next    add the passphrase to node.yaml → delegate: {{ enabled: true, secrets: [\"…\"] }} and restart sth-core; `sth-cli status` / the metrics page show when {username} enters the active set");
     }
@@ -909,7 +1085,7 @@ pub async fn delegate_setup(api: String, a: DelegateSetupArgs) -> Result<()> {
         };
         let missing = need - have;
         println!("        sending {} STH from the funding wallet", coins_str(missing));
-        run(ChainSource::Api(api.clone()), TxArgs { passphrase: funder.clone(), node_config: None, api: None, second_passphrase: None, nonce: None, dry_run: false, fee: None, cmd: TxCmd::Transfer { to: address.clone(), amount: coins_str(missing), memo: Some(format!("delegate {}", a.username)) } }).await?;
+        run(ChainSource::Api(api.clone()), TxArgs { passphrase: Some(funder.clone()), node_config: None, api: None, second_passphrase: None, nonce: None, dry_run: false, fee: None, cmd: TxCmd::Transfer { to: address.clone(), amount: coins_str(missing), memo: Some(format!("delegate {}", a.username)) } }).await?;
         let c = ctx.clone();
         wait_for("funding", a.timeout, move || { let c = c.clone(); Box::pin(async move { balance(c).await >= need }) }).await?;
     } else {
@@ -921,7 +1097,7 @@ pub async fn delegate_setup(api: String, a: DelegateSetupArgs) -> Result<()> {
         Some(u) if u == a.username => println!("        already registered as {u}"),
         Some(u) => bail!("wallet {address} is already the delegate {u}"),
         None => {
-            run(ChainSource::Api(api.clone()), TxArgs { passphrase: phrase.clone(), node_config: None, api: None, second_passphrase: None, nonce: None, dry_run: false, fee: None, cmd: TxCmd::DelegateRegister { username: a.username.clone() } }).await?;
+            run(ChainSource::Api(api.clone()), TxArgs { passphrase: Some(phrase.clone()), node_config: None, api: None, second_passphrase: None, nonce: None, dry_run: false, fee: None, cmd: TxCmd::DelegateRegister { username: a.username.clone() } }).await?;
             let c = ctx.clone();
             let u = a.username.clone();
             wait_for("registration", a.timeout, move || { let c = c.clone(); let u = u.clone(); Box::pin(async move { c.get(&format!("/api/delegates/{u}")).await.ok().is_some_and(|d| d["address"] == c.address) }) }).await?;
@@ -933,7 +1109,7 @@ pub async fn delegate_setup(api: String, a: DelegateSetupArgs) -> Result<()> {
         if pq_locked {
             println!("        wallet already has a PQ key — skipped (rotate with `sth-cli tx pq-register` if needed)");
         } else {
-            run(ChainSource::Api(api.clone()), TxArgs { passphrase: phrase.clone(), node_config: None, api: None, second_passphrase: Some(p.clone()), nonce: None, dry_run: false, fee: None, cmd: TxCmd::PqRegister { old_second_passphrase: None } }).await?;
+            run(ChainSource::Api(api.clone()), TxArgs { passphrase: Some(phrase.clone()), node_config: None, api: None, second_passphrase: Some(p.clone()), nonce: None, dry_run: false, fee: None, cmd: TxCmd::PqRegister { old_second_passphrase: None } }).await?;
             let c = ctx.clone();
             wait_for("PQ key", a.timeout, move || { let c = c.clone(); Box::pin(async move { c.get(&format!("/api/wallets/{}", c.address)).await.ok().is_some_and(|w| w["quantumShield"]["active"] == true) }) }).await?;
         }
@@ -1037,5 +1213,28 @@ mod tests {
         let cfg = NodeConfig::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(cfg.delegate.secrets, vec!["a", "b"]);
         assert_eq!(cfg.delegate.pq_secrets, vec!["p"]);
+    }
+    #[test]
+    fn legacy_second_signature_registration_and_use() {
+        let keys = KeyPair::from_passphrase("main phrase").unwrap();
+        let second = KeyPair::from_passphrase("second phrase").unwrap();
+        let base = json!({ "version": 2, "network": 63, "typeGroup": 1, "nonce": "1", "senderPublicKey": keys.public_key_hex(), "amount": "0", "expiration": 0 });
+        let mut reg = base.clone();
+        reg.as_object_mut().unwrap().extend(json!({ "type": 1, "fee": "500000000", "asset": { "signature": { "publicKey": second.public_key_hex() } } }).as_object().unwrap().clone());
+        let tx = sign_with_second(serde_json::from_value(reg).unwrap(), &keys, &SecondSigner::None, 0).unwrap();
+        assert!(!tx.is_pq());
+        let bytes = crate::crypto::serialize_transaction(&tx, crate::crypto::SerializeOptions::default(), crate::config::Network::mainnet_ref()).unwrap();
+        let back = crate::crypto::deserialize_transaction(&bytes).unwrap();
+        assert_eq!(back.id, tx.id);
+        assert!(crate::crypto::verify_transaction_signature(&back).unwrap());
+        let pk = crate::rules::registered_second_key(&back).unwrap().unwrap().to_string();
+        assert_eq!(pk, second.public_key_hex());
+        assert!(crate::rules::check_second_signature(&back, None).is_ok());
+        let mut t = base;
+        t.as_object_mut().unwrap().extend(json!({ "type": 0, "nonce": "2", "fee": "100000000", "amount": "1", "recipientId": keys.address(63).unwrap() }).as_object().unwrap().clone());
+        let signed = sign_with_second(serde_json::from_value(t.clone()).unwrap(), &keys, &SecondSigner::Legacy(second), 0).unwrap();
+        assert!(crate::rules::check_second_signature(&signed, Some(&pk)).is_ok());
+        let unsigned = sign_with_second(serde_json::from_value(t).unwrap(), &keys, &SecondSigner::None, 0).unwrap();
+        assert!(crate::rules::check_second_signature(&unsigned, Some(&pk)).unwrap_err().starts_with("MissingSecondSignatureError"));
     }
 }

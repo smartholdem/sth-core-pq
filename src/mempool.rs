@@ -391,7 +391,7 @@ impl Mempool {
             let summary = describe(&tx, self.storage.network().pubkey_hash);
             match self.validate(&tx).await {
                 Ok(Admit { broadcast, replaces, evicts }) => {
-                    tracing::info!("Received transaction {summary}");
+                    tracing::info!("Received transaction {summary} from {origin}");
                     if let Some(h) = self.fee_hint(&tx) {
                         tracing::info!(%id, fee = tx.fee, legacy_min_fee = h["legacyMinFee"].as_str().unwrap_or("?"), "fee advisor: legacy pools will refuse this fee — only PQ delegates will forge it");
                     }
@@ -421,7 +421,7 @@ impl Mempool {
                     if type_ == "ERR_LOW_FEE" {
                         self.low_fee_rejected.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    tracing::warn!("Rejected transaction {summary}: {type_} {message}");
+                    tracing::warn!("Rejected transaction {summary} from {origin}: {type_} {message}");
                     errors.insert(id.clone(), PoolError { type_, message });
                     resp.invalid.push(id);
                 }
@@ -461,8 +461,8 @@ impl Mempool {
         if self.storage.get_transaction(&id).map_err(storage_err)?.is_some() {
             return Err(("ERR_FORGED".into(), format!("Transaction {id} is already forged")));
         }
-        if !(tx.version == 2 || tx.is_pq()) || !(tx.type_group == TYPE_GROUP_CORE || tx.is_sobj() || tx.is_token()) {
-            return Err(("ERR_UNKNOWN".into(), "Only version 2 / 3 core, sObject and token transactions are supported".into()));
+        if !(tx.version == 2 || tx.is_pq()) || !(tx.type_group == TYPE_GROUP_CORE || tx.is_sobj() || tx.is_token() || tx.is_nft()) {
+            return Err(("ERR_UNKNOWN".into(), "Only version 2 / 3 core, sObject, token and NFT transactions are supported".into()));
         }
         if let Some(n) = tx.network {
             if n != self.network.pubkey_hash {
@@ -483,6 +483,7 @@ impl Mempool {
                 return Err(("ERR_BAD_DATA".into(), format!("Invalid recipient {recipient}")));
             }
         }
+        self.antispam.check_wallets(&sender, recipients(tx).into_iter())?;
 
         let wallet = self.storage.get_wallet(&sender).map_err(storage_err)?;
         let (balance, nonce, second_pk) = wallet.as_ref().map(|w| (w.balance, w.nonce, w.second_public_key.clone())).unwrap_or((0, 0, None));
@@ -556,6 +557,41 @@ impl Mempool {
             let view = PoolTokenView { storage: &self.storage, pool: &pool, sender_pk: &tx.sender_public_key };
             crate::rules::check_token(tx, &a, &sender, &view).map_err(|e| ("ERR_APPLY".into(), e))?;
             crate::rules::check_token_reserved(tx, &a, &sender, &view, ms).map_err(|e| ("ERR_APPLY".into(), e))?;
+        } else if tx.is_nft() {
+            use crate::models::nft;
+            let height = self.storage.get_last_height().map_err(storage_err)?;
+            let ms = self.storage.network().milestone(height + 1);
+            let code = |e: &str| e.split(':').next().filter(|c| !c.contains(' ') && c.contains('_')).unwrap_or("ERR_APPLY").to_string();
+            let a = crate::nft::check_nft_format(tx, ms).map_err(|e| (code(&e), e))?;
+            if let Some(r) = a.recipient_id.as_deref() {
+                if !validate_address(r, self.network.pubkey_hash) {
+                    return Err(("ERR_BAD_DATA".into(), format!("Invalid recipient {r}")));
+                }
+                self.antispam.check_wallets(&sender, std::iter::once(r))?;
+            }
+            // everything pending except the transaction this one replaces (same sender + nonce)
+            let others: Vec<(u16, crate::models::NftAsset)> = pool
+                .values()
+                .filter(|p| !(p.sender_public_key == tx.sender_public_key && p.nonce == tx.nonce))
+                .filter_map(|p| p.nft_asset().map(|o| (p.type_, o)))
+                .collect();
+            if tx.type_ == nft::MINT {
+                // a mint is only valid while the sender still owns the ticker at its place in the block: with the ticker
+                // on sale or being handed over that can change under it, and a block carrying such a mint would be invalid
+                let on_sale = self.storage.get_sobject(&a.id).ok().flatten().is_some_and(|(_, rec)| rec.price.is_some());
+                let moving = pending.iter().any(|p| p.sobj_asset().is_some_and(|e| e.registration_id.as_deref() == Some(a.id.as_str()) && matches!(e.action, crate::models::sobj::ACTION_TRANSFER | crate::models::sobj::ACTION_SELL)));
+                if on_sale || moving {
+                    return Err(("ERR_PENDING".into(), "The collection ticker is on sale or being transferred — cancel the sale (or wait for the transfer) before minting".into()));
+                }
+                let waiting: u32 = others.iter().filter(|(t, o)| *t == nft::MINT && o.id == a.id).map(|(_, o)| o.count.unwrap_or(0) as u32).sum();
+                if waiting + a.count.unwrap_or(0) as u32 > ms.nft.pool_max_pending {
+                    return Err(("pool_mint_limit".into(), format!("pool_mint_limit: {waiting} items of this collection are already waiting in the pool (limit {})", ms.nft.pool_max_pending)));
+                }
+            } else if others.iter().any(|(t, o)| *t != nft::MINT && o.id == a.id && o.serial == a.serial) {
+                return Err(("ERR_PENDING".into(), "A transfer or burn of this NFT is already pending".into()));
+            }
+            let view = PoolNftView { storage: &self.storage, pending: &others };
+            crate::nft::check_nft(tx, &a, &sender, &view, ms).map_err(|e| (code(&e), e))?;
         } else if tx.type_group != crate::models::TYPE_GROUP_CORE {
             if !tx.is_sobj() {
                 return Err(("ERR_UNKNOWN".into(), format!("unsupported typeGroup {} type {}", tx.type_group, tx.type_)));
@@ -573,7 +609,8 @@ impl Mempool {
             let taken = |name: &str, t: u8| self.storage.sobj_by_name(name, t).ok().flatten().is_some();
             let lookup = |reg: &str| self.storage.get_sobject(reg).ok().flatten();
             let supply = |id: &str| self.storage.token_state(id).ok().flatten().map(|s| s.supply);
-            crate::rules::check_sobj(tx, self.storage.network().milestone(height + 1), wallet.as_ref(), &no_pending, taken, lookup, supply).map_err(|e| ("ERR_APPLY".into(), e))?;
+            let nft_live = |id: &str| self.storage.nft_collection(id).ok().flatten().map_or(0, |c| c.live_count);
+            crate::rules::check_sobj(tx, self.storage.network().milestone(height + 1), wallet.as_ref(), &no_pending, taken, lookup, supply, nft_live).map_err(|e| ("ERR_APPLY".into(), e))?;
             if let Some(e) = tx.sobj_asset().filter(|e| e.action == crate::models::sobj::ACTION_REGISTER) {
                 let name = e.data.name.unwrap_or_default().to_lowercase();
                 let clash = pool.values().any(|p| {
@@ -629,6 +666,18 @@ impl Mempool {
             Ok(out)
         } else {
             Err(("ERR_POOL_FULL".into(), format!("Transaction pool is full and the fee {} ({new_rate:.2} per byte) does not beat the cheapest pending transactions (replace-by-fee)", tx.fee)))
+        }
+    }
+
+    /// Remove transactions the forger could not put into a block (`(id, reason)`): valid against the chain state,
+    /// invalid at their place in the block. Left in the pool they would cost every delegate its slot.
+    pub async fn evict(&self, refused: &[(String, String)]) {
+        let mut pool = self.txs.write().await;
+        for (id, reason) in refused {
+            if let Some(t) = self.remove_locked(&mut pool, id) {
+                self.expired.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!("Dropped pending transaction refused by block validation: {} — {reason}", describe(&t, self.network.pubkey_hash));
+            }
         }
     }
 
@@ -759,7 +808,8 @@ impl Mempool {
             .filter(|_| tx.type_group == crate::models::TYPE_GROUP_TOKEN && tx.type_ == crate::models::token::BUY)
             .and_then(|a| Some(self.storage.token_order(a.order_id.as_deref()?).ok().flatten()?.cost(a.amount.unwrap_or(0))))
             .unwrap_or(0);
-        tx.amount as i128 + tx.fee as i128 + payments as i128 + buy_price as i128 + token_buy as i128
+        let nft_buy = tx.nft_asset().filter(|_| tx.type_ == crate::models::nft::BUY).and_then(|a| a.price).unwrap_or(0);
+        tx.amount as i128 + tx.fee as i128 + payments as i128 + buy_price as i128 + token_buy as i128 + nft_buy as i128
     }
 }
 
@@ -768,6 +818,36 @@ fn sth(amount: u64) -> String {
 }
 
 /// One-line, human-readable summary for the log: type, sender → recipient, amount, fee, id.
+/// SHIP-26 view for the mempool: storage state plus the mints / transfers already waiting in the pool.
+struct PoolNftView<'a> {
+    storage: &'a Storage,
+    pending: &'a [(u16, crate::models::NftAsset)],
+}
+
+impl crate::nft::NftView for PoolNftView<'_> {
+    fn collection(&self, id: &str) -> Option<crate::storage::NftCollection> {
+        let mut c = self.storage.nft_collection(id).ok().flatten()?;
+        // serials the waiting mints will take count against the cap
+        c.last_serial += self.pending.iter().filter(|(t, o)| *t == crate::models::nft::MINT && o.id == id).map(|(_, o)| o.count.unwrap_or(0) as u32).sum::<u32>();
+        Some(c)
+    }
+    fn collection_owner(&self, id: &str) -> Option<String> {
+        self.storage.token_owner(id).ok().flatten()
+    }
+    fn item(&self, id: &str, serial: u32) -> Option<crate::storage::NftItem> {
+        self.storage.nft_item(id, serial).ok().flatten()
+    }
+    fn wallet_count(&self, address: &str) -> u32 {
+        let incoming: u32 = self
+            .pending
+            .iter()
+            .filter(|(t, o)| *t != crate::models::nft::BURN && o.recipient_id.as_deref() == Some(address))
+            .map(|(t, o)| if *t == crate::models::nft::MINT { o.count.unwrap_or(0) as u32 } else { 1 })
+            .sum();
+        self.storage.nft_wallet_count(address).unwrap_or(0) + incoming
+    }
+}
+
 /// Token view for the mempool: storage state minus the sender's pending token spends.
 struct PoolTokenView<'a> {
     storage: &'a crate::storage::Storage,
@@ -839,6 +919,8 @@ fn describe(tx: &Transaction, pubkey_hash: u8) -> String {
     let id = tx.id.as_deref().unwrap_or("?");
     let kind = if let Some(a) = tx.token_asset() {
         format!("Token[{}] {}", ["init", "transfer", "mint", "burn", "meta"].get(tx.type_ as usize).unwrap_or(&"?"), &a.id[..12])
+    } else if let Some(a) = tx.nft_asset() {
+        format!("Nft[{}] {}", ["mint", "transfer", "burn", "?", "sell", "buy", "cancel"].get(tx.type_ as usize).unwrap_or(&"?"), &a.id[..a.id.len().min(12)])
     } else if tx.is_sobj() {
         let a = tx.sobj_asset().unwrap_or_default();
         format!("SmartObject[{}] {}", ["register", "update", "resign"].get(a.action as usize).unwrap_or(&"?"), a.data.name.unwrap_or_default())

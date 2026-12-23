@@ -227,6 +227,10 @@ pub fn verify_block(block: &Block, network: &Network) -> BlockVerification {
             } else if let Err(e) = crate::rules::check_token_format(tx, milestone) {
                 errors.push(format!("{e}: {id}"));
             }
+        } else if tx.is_nft() {
+            if let Err(e) = crate::nft::check_nft_format(tx, milestone) {
+                errors.push(format!("{e}: {id}"));
+            }
         } else if !tx.is_sobj() {
             errors.push(format!("Unsupported transaction typeGroup {} type {}: {id}", tx.type_group, tx.type_));
         } else if !milestone.sobj_active {

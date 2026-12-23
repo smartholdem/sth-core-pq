@@ -610,6 +610,11 @@ pub fn apply_blocks(storage: &Storage, network: &Network, blocks: &[Block], mut 
         r?;
     }
     if verify {
+        // another intake path moved the chain past the caller's tip: stateful checks would see these blocks' own effects
+        let last = storage.get_last_height()?;
+        if last != 0 && blocks.first().is_some_and(|b| b.height != last + 1) {
+            return Err(Error::StaleTip(format!("block {} cannot be applied: chain tip is {last}", blocks[0].height)));
+        }
         check_stateful_rules(storage, network, blocks)?;
     }
     storage.apply_blocks(blocks)?;
@@ -627,6 +632,10 @@ struct BatchTokenView<'a> {
     orders: HashMap<String, crate::storage::TokenOrder>,
     /// Pending sObject registrations of the batch (sender → id → record); raw pointer because the map is mutated between calls.
     sobjects: *const HashMap<String, BTreeMap<String, crate::storage::SmartObject>>,
+    /// SHIP-26 state touched inside the batch: collections, items (`None` = burned), items held per wallet.
+    nft_collections: HashMap<String, crate::storage::NftCollection>,
+    nft_items: HashMap<(String, u32), Option<crate::storage::NftItem>>,
+    nft_counts: HashMap<String, u32>,
 }
 
 impl BatchTokenView<'_> {
@@ -698,6 +707,58 @@ impl BatchTokenView<'_> {
         }
     }
 
+    /// Effects of a checked typeGroup-4 transaction on the batch view.
+    fn apply_nft(&mut self, type_: u16, a: &crate::models::NftAsset, sender: &str, height: u64) {
+        use crate::models::nft;
+        use crate::nft::NftView;
+        let Some(mut c) = self.collection(&a.id) else { return };
+        let bump = |view: &mut Self, addr: &str, delta: i64| {
+            let cur = view.wallet_count(addr) as i64;
+            view.nft_counts.insert(addr.to_string(), (cur + delta).max(0) as u32);
+        };
+        match type_ {
+            nft::MINT => {
+                let to = a.recipient_id.clone().unwrap_or_default();
+                let count = a.count.unwrap_or(0) as u32;
+                for serial in c.last_serial + 1..=c.last_serial + count {
+                    self.nft_items.insert((a.id.clone(), serial), Some(crate::storage::NftItem { holder: to.clone(), minted: height, uri: a.uri.clone(), price: None }));
+                }
+                c.last_serial += count;
+                c.live_count += count;
+                bump(self, &to, count as i64);
+            }
+            nft::TRANSFER => {
+                let serial = a.serial.unwrap_or(0);
+                let to = a.recipient_id.clone().unwrap_or_default();
+                if let Some(mut item) = self.item(&a.id, serial) {
+                    item.holder = to.clone();
+                    self.nft_items.insert((a.id.clone(), serial), Some(item));
+                    bump(self, sender, -1);
+                    bump(self, &to, 1);
+                }
+            }
+            nft::SELL | nft::CANCEL | nft::BUY => {
+                let serial = a.serial.unwrap_or(0);
+                if let Some(mut item) = self.item(&a.id, serial) {
+                    item.price = if type_ == nft::SELL { a.price } else { None };
+                    if type_ == nft::BUY {
+                        bump(self, &item.holder, -1);
+                        bump(self, sender, 1);
+                        item.holder = sender.to_string();
+                    }
+                    self.nft_items.insert((a.id.clone(), serial), Some(item));
+                }
+            }
+            nft::BURN => {
+                self.nft_items.insert((a.id.clone(), a.serial.unwrap_or(0)), None);
+                c.live_count = c.live_count.saturating_sub(1);
+                bump(self, sender, -1);
+            }
+            _ => {}
+        }
+        self.nft_collections.insert(a.id.clone(), c);
+    }
+
     fn set_owner(&mut self, id: &str, owner: &str) {
         if let Some(st) = self.state_mut(id) {
             st.owner = owner.to_string();
@@ -710,6 +771,24 @@ impl BatchTokenView<'_> {
             self.states.insert(id.to_string(), st);
         }
         self.states.get_mut(id)
+    }
+}
+
+impl crate::nft::NftView for BatchTokenView<'_> {
+    fn collection(&self, id: &str) -> Option<crate::storage::NftCollection> {
+        self.nft_collections.get(id).cloned().or_else(|| self.storage.nft_collection(id).ok().flatten())
+    }
+    fn collection_owner(&self, id: &str) -> Option<String> {
+        crate::rules::TokenView::token_owner(self, id)
+    }
+    fn item(&self, id: &str, serial: u32) -> Option<crate::storage::NftItem> {
+        match self.nft_items.get(&(id.to_string(), serial)) {
+            Some(i) => i.clone(),
+            None => self.storage.nft_item(id, serial).ok().flatten(),
+        }
+    }
+    fn wallet_count(&self, address: &str) -> u32 {
+        self.nft_counts.get(address).copied().unwrap_or_else(|| self.storage.nft_wallet_count(address).unwrap_or(0))
     }
 }
 
@@ -767,8 +846,10 @@ pub fn check_stateful_rules(storage: &Storage, network: &Network, blocks: &[Bloc
     let mut sth_delta: HashMap<String, i128> = HashMap::new();
     // HTLC locks opened inside the batch: lock id → (lock sender, recipient, amount)
     let mut pending_locks: HashMap<String, (String, String, u64)> = HashMap::new();
-    let mut tokens = BatchTokenView { storage, states: HashMap::new(), balances: HashMap::new(), orders: HashMap::new(), sobjects: &sobjects as *const _ };
+    let mut tokens = BatchTokenView { storage, states: HashMap::new(), balances: HashMap::new(), orders: HashMap::new(), sobjects: &sobjects as *const _, nft_collections: HashMap::new(), nft_items: HashMap::new(), nft_counts: HashMap::new() };
     for block in blocks {
+        // SHIP-26: items minted in this block (consensus limit `nft.maxMintPerBlock`)
+        let mut minted_in_block: u32 = 0;
         // stage C: the hybrid block signature is checked against the delegate's PQ key as of the state BEFORE this block
         if block.version == crate::models::BLOCK_VERSION_PQ {
             let generator = address_from_public_key(&block.generator_public_key, network.pubkey_hash)?;
@@ -879,6 +960,41 @@ pub fn check_stateful_rules(storage: &Storage, network: &Network, blocks: &[Bloc
                     *sth_delta.entry(seller).or_default() += total;
                 }
                 tokens.apply(tx.type_, &a, &sender, block.height, tx.id.as_deref().unwrap_or_default());
+                if tx.type_ == crate::models::token::INIT && a.flags.unwrap_or(0) & crate::models::token::FLAG_NFT != 0 {
+                    tokens.nft_collections.insert(a.id.clone(), crate::storage::NftCollection { cap: a.supply_cap.unwrap_or(0) as u32, royalty_bps: a.royalty_bps.unwrap_or(0), last_serial: 0, live_count: 0, init_height: block.height, listed: 0 });
+                }
+                continue;
+            }
+            if tx.type_group == crate::models::TYPE_GROUP_NFT {
+                let ms = storage.network().milestone(block.height);
+                let a = crate::nft::check_nft_format(tx, ms).map_err(fail)?;
+                tokens.sobjects = &sobjects as *const _;
+                crate::nft::check_nft(tx, &a, &sender, &tokens, ms).map_err(fail)?;
+                if tx.type_ == crate::models::nft::MINT {
+                    minted_in_block += a.count.unwrap_or(0) as u32;
+                    if minted_in_block > ms.nft.max_mint_per_block {
+                        return Err(fail(format!("block_mint_limit: more than {} items minted in one block", ms.nft.max_mint_per_block)));
+                    }
+                }
+                if tx.type_ == crate::models::nft::BUY {
+                    // STH legs of a purchase, on top of the fee: buyer → seller, royalty → current ticker owner. Always strict.
+                    use crate::nft::NftView;
+                    let price = a.price.unwrap_or(0);
+                    let have = wallet.as_ref().map(|w| w.balance as i128).unwrap_or(0);
+                    if have < price as i128 + tx.fee as i128 {
+                        return Err(fail(format!("nft_insufficient_balance: buyer has {have}, needs {}", price as i128 + tx.fee as i128)));
+                    }
+                    let seller = tokens.item(&a.id, a.serial.unwrap_or(0)).map(|i| i.holder).unwrap_or_default();
+                    let owner = tokens.collection_owner(&a.id);
+                    let bps = tokens.collection(&a.id).map_or(0, |c| c.royalty_bps);
+                    let royalty = crate::nft::royalty(price, bps, &seller, owner.as_deref());
+                    *sth_delta.entry(sender.clone()).or_default() -= price as i128;
+                    *sth_delta.entry(seller).or_default() += (price - royalty) as i128;
+                    if let (Some(owner), true) = (owner, royalty > 0) {
+                        *sth_delta.entry(owner).or_default() += royalty as i128;
+                    }
+                }
+                tokens.apply_nft(tx.type_, &a, &sender, block.height);
                 continue;
             }
             if tx.is_sobj() {
@@ -903,7 +1019,8 @@ pub fn check_stateful_rules(storage: &Storage, network: &Network, blocks: &[Bloc
                 let empty = BTreeMap::new();
                 let pending_ref = sobjects.get(&sender).unwrap_or(&empty);
                 let supply = |id: &str| crate::rules::TokenView::token_state(&tokens, id).map(|s| s.supply);
-                crate::rules::check_sobj(tx, storage.network().milestone(block.height), wallet.as_ref(), pending_ref, taken, &lookup, supply).map_err(fail)?;
+                let nft_live = |id: &str| crate::nft::NftView::collection(&tokens, id).map_or(0, |c| c.live_count);
+                crate::rules::check_sobj(tx, storage.network().milestone(block.height), wallet.as_ref(), pending_ref, taken, &lookup, supply, nft_live).map_err(fail)?;
                 let buy = e.action == crate::models::sobj::ACTION_BUY;
                 if buy || e.action == crate::models::sobj::ACTION_TRANSFER {
                     let reg = e.registration_id.clone().unwrap_or_default();

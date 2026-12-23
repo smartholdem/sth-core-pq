@@ -690,7 +690,7 @@ impl Session {
             for entry in entries {
                 if let Some(tx) = st.storage.get_transaction(&entry.id).map_err(|e| e.to_string())? {
                     let ts = st.storage.get_block_by_height(entry.height).ok().flatten().map(|b| b.timestamp);
-                    let hit: Vec<String> = crate::storage::tx_addresses(&tx, net).unwrap_or_default().into_iter().filter(|a| self.addresses.contains(a)).collect();
+                    let hit: Vec<String> = st.storage.tx_parties(&tx, entry.height).unwrap_or_default().into_iter().filter(|a| self.addresses.contains(a)).collect();
                     let tx_json = render::tx_json(&st, &tx, ts, false, tip).map_err(|e| e.1)?;
                     self.emit(json!({ "type": "tx", "addresses": hit, "height": entry.height, "replay": true, "tx": tx_json })).await?;
                     replayed += 1;
@@ -730,7 +730,7 @@ impl Session {
         let net = st.network.pubkey_hash;
         let mut touched: Vec<String> = Vec::new();
         for tx in &block.transactions {
-            let hit: Vec<String> = crate::storage::tx_addresses(tx, net).unwrap_or_default().into_iter().filter(|a| self.addresses.contains(a)).collect();
+            let hit: Vec<String> = st.storage.tx_parties(tx, block.height).unwrap_or_default().into_iter().filter(|a| self.addresses.contains(a)).collect();
             if !hit.is_empty() && self.topics.wallet {
                 let mut confirmed = tx.clone();
                 confirmed.block_height = Some(block.height);

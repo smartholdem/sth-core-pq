@@ -87,6 +87,16 @@ pub async fn configuration(State(st): State<Shared>) -> ApiResult {
             "tokens": m.tokens,
             "tokenMarket": token_market_json(m),
             "masternodes": masternodes_json(m),
+            "nft": {
+                "enabled": m.nft.enabled,
+                "typeGroup": crate::models::TYPE_GROUP_NFT,
+                "flag": crate::models::token::FLAG_NFT,
+                "fees": { "init": m.token_fees.init.to_string(), "mint": m.nft.mint_fee.to_string(), "transfer": m.nft.transfer_fee.to_string(), "burn": m.nft.burn_fee.to_string(), "sell": m.nft.sell_fee.to_string(), "buy": m.nft.buy_fee.to_string(), "cancel": m.nft.cancel_fee.to_string() },
+                "market": m.nft.market,
+                "limits": { "maxSupply": m.nft.max_supply, "maxMintPerTx": m.nft.max_mint_per_tx, "maxMintPerBlock": m.nft.max_mint_per_block, "maxPerWallet": m.nft.max_per_wallet, "poolMaxPending": m.nft.pool_max_pending },
+                "maxRoyaltyBps": crate::models::nft::MAX_ROYALTY_BPS,
+                "uriSchemes": crate::models::nft::URI_SCHEMES,
+            },
             "sobjFees": { "register": crate::models::sobj::FEE_REGISTER.to_string(), "tickerRegister": m.sobj_fees.ticker_register.to_string() },
             "tokenFees": { "init": m.token_fees.init.to_string(), "transfer": m.token_fees.transfer.to_string(), "transferPerRecipient": m.token_fees.transfer_per_recipient.to_string(), "mint": m.token_fees.mint.to_string(), "burn": m.token_fees.burn.to_string(), "meta": m.token_fees.meta.to_string(), "initBurnPercent": m.token_fees.init_burn_percent, "initBurn": m.token_fees.init_burn().to_string() }, "tokenMetaMaxLogoBytes": crate::models::token::META_MAX_LOGO, "sobjV2": m.sobj_v2, "strictBalance": m.strict_balance, "minCoreVersion": m.min_core_version,
             "tokenTransferMaxRecipients": m.token_transfer_max_recipients,
@@ -293,6 +303,14 @@ pub async fn transaction_types(State(st): State<Shared>) -> ApiResult {
             if st.network.milestone(last_height(&st)? + 1).token_market.price_per_token {
                 data["3"]["TokenSellV2"] = json!(8);
             }
+        }
+    }
+    if st.network.milestone(last_height(&st)? + 1).nft.enabled {
+        data["4"] = json!({ "NftMint": 0, "NftTransfer": 1, "NftBurn": 2 });
+        if st.network.milestone(last_height(&st)? + 1).nft.market {
+            data["4"]["NftSell"] = json!(4);
+            data["4"]["NftBuy"] = json!(5);
+            data["4"]["NftCancel"] = json!(6);
         }
     }
     Ok(Json(json!({ "data": data })))

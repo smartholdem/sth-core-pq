@@ -29,6 +29,51 @@ pub const TYPE_GROUP_SOBJ: u32 = 2;
 /// Native tokens (typeGroup 3) — see docs/SPEC-TOKENS-NATIVE.md.
 pub const TYPE_GROUP_TOKEN: u32 = 3;
 
+/// SHIP-26 native NFT (typeGroup 4): items of a collection = a ticker token initialized with `token::FLAG_NFT`.
+pub const TYPE_GROUP_NFT: u32 = 4;
+
+pub mod nft {
+    pub const MINT: u16 = 0;
+    pub const TRANSFER: u16 = 1;
+    pub const BURN: u16 = 2;
+    /// Type 3 (metadata update) is reserved.
+    /// Market (milestone `nft.market`): list an item for STH, buy a listed item, withdraw the listing.
+    pub const SELL: u16 = 4;
+    pub const BUY: u16 = 5;
+    pub const CANCEL: u16 = 6;
+    /// Highest listing price: 10^17 smartoshi (1 000 000 000 STH).
+    pub const MAX_PRICE: u64 = 100_000_000_000_000_000;
+    /// Royalty ceiling: 500 bps = 5 %.
+    pub const MAX_ROYALTY_BPS: u16 = 500;
+    pub const MAX_URI: usize = 255;
+    pub const MAX_MEMO: usize = 64;
+    pub const URI_SCHEMES: [&str; 3] = ["https://", "ipfs://", "ntfry://"];
+}
+
+/// `asset.nft` of a typeGroup-4 transaction (fields depend on the type, see docs/SHIPs/SHIP-26.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NftAsset {
+    /// Collection id = registration id of the ticker sObject.
+    pub id: String,
+    /// Mint: number of items (serials are assigned by the chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u16>,
+    /// Transfer / burn: serial number of the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_id: Option<String>,
+    /// Mint of a single item: its own metadata pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memo: Option<String>,
+    /// Sell: asking price; buy: the price the buyer agrees to (must equal the listing). Smartoshi.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_u64_str")]
+    pub price: Option<u64>,
+}
+
 pub mod token {
     pub const INIT: u16 = 0;
     pub const TRANSFER: u16 = 1;
@@ -53,6 +98,8 @@ pub mod token {
     pub const FLAG_MINTABLE: u8 = 1;
     pub const FLAG_BURNABLE: u8 = 2;
     pub const FLAG_FROZEN_CAP: u8 = 4;
+    /// SHIP-26: the token is an NFT collection (decimals 0, items are minted by typeGroup 4), milestone `nft.enabled`.
+    pub const FLAG_NFT: u8 = 32;
     /// sObject type that acts as the ticker registry.
     pub const TICKER_SOBJ_TYPE: u8 = 5;
     pub const MAX_DECIMALS: u8 = 8;
@@ -125,6 +172,9 @@ pub struct TokenAsset {
     pub initial_supply: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_u64_str")]
     pub supply_cap: Option<u64>,
+    /// SHIP-26: royalty of an NFT collection in basis points (TokenInit with `FLAG_NFT` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub royalty_bps: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfers: Option<Vec<TokenTransferItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +396,18 @@ impl Transaction {
 
     pub fn is_token(&self) -> bool {
         self.type_group == TYPE_GROUP_TOKEN && self.type_ <= token::LAST
+    }
+
+    pub fn is_nft(&self) -> bool {
+        self.type_group == TYPE_GROUP_NFT && matches!(self.type_, nft::MINT | nft::TRANSFER | nft::BURN | nft::SELL | nft::BUY | nft::CANCEL)
+    }
+
+    /// `asset.nft` of a typeGroup-4 transaction.
+    pub fn nft_asset(&self) -> Option<NftAsset> {
+        if !self.is_nft() {
+            return None;
+        }
+        serde_json::from_value(self.asset.as_ref()?.extra.get("nft")?.clone()).ok()
     }
 
     /// `asset.token` of a typeGroup-3 transaction.

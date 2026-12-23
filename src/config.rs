@@ -120,6 +120,49 @@ pub struct Milestone {
     /// SHIP-35 BFT finality gadget: `active` = hard mode (rollback below a certified block is refused). Off = soft mode.
     #[serde(default)]
     pub finality: FinalityParams,
+    /// The token registry entry follows the ticker with its pending supply / manifest changes when the ticker changes
+    /// hands in the same block or sync batch (before: those changes were lost or the block could not be written).
+    #[serde(default)]
+    pub token_handover_fix: bool,
+    /// SHIP-26 native NFT (typeGroup 4 + TokenInit with the NFT flag). Off until the activation milestone.
+    #[serde(default)]
+    pub nft: NftParams,
+}
+
+/// `milestones[].nft` — SHIP-26 fees (smartoshi) and limits; every key has a default so a later milestone may patch one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NftParams {
+    pub enabled: bool,
+    /// Mint fee per item (default 10 STH).
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub mint_fee: u64,
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub transfer_fee: u64,
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub burn_fee: u64,
+    /// Upper bound of a collection's size cap.
+    pub max_supply: u32,
+    pub max_mint_per_tx: u16,
+    /// Items minted per block (consensus).
+    pub max_mint_per_block: u32,
+    pub max_per_wallet: u32,
+    /// Pending minted items per collection a node keeps in its pool (node policy, not consensus).
+    pub pool_max_pending: u32,
+    /// Built-in market: NftSell / NftBuy / NftCancel with royalty to the collection owner.
+    pub market: bool,
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub sell_fee: u64,
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub buy_fee: u64,
+    #[serde(deserialize_with = "de_u64_lenient")]
+    pub cancel_fee: u64,
+}
+
+impl Default for NftParams {
+    fn default() -> Self {
+        Self { enabled: false, mint_fee: 1_000_000_000, transfer_fee: 10_000_000, burn_fee: 10_000_000, max_supply: 10_000, max_mint_per_tx: 50, max_mint_per_block: 100, max_per_wallet: 10_000, pool_max_pending: 500, market: false, sell_fee: 100_000_000, buy_fee: 10_000_000, cancel_fee: 10_000_000 }
+    }
 }
 
 /// `milestones[].finality` — see docs/SHIPs/SHIP-35.md. Legacy nodes ignore votes, so soft mode is always safe.
@@ -348,6 +391,8 @@ impl Default for Milestone {
             strict_balance: false,
             min_core_version: String::new(),
             pq: PqParams::default(),
+            nft: NftParams::default(),
+            token_handover_fix: false,
         }
     }
 }
@@ -775,6 +820,16 @@ mod tests {
     }
 
     #[test]
+    fn mainnet_pq_stage_b_at_12_900_000() {
+        let n = Network::mainnet();
+        assert!(!n.milestone(12_899_999).pq.active);
+        let m = n.milestone(12_900_000);
+        assert!(m.pq.active && !m.pq.blocks);
+        assert_eq!((m.pq.fee_per_byte, m.pq.commitment_grace, m.min_core_version.as_str()), (10_000, 86_400, "0.30.4"));
+        assert_eq!(n.pq_activation_height(), Some(12_900_000));
+    }
+
+    #[test]
     fn mainnet_tokens_market_at_12_500_000() {
         let n = Network::mainnet();
         let before = n.milestone(12_499_999);
@@ -791,7 +846,16 @@ mod tests {
         assert!(!n.milestone(12_949_999).token_market.price_per_token);
         let v2 = n.milestone(12_950_000);
         assert!(v2.token_market.price_per_token && v2.token_market.enabled && v2.tokens);
-        assert_eq!((v2.token_market.max_open_orders, v2.min_core_version.as_str()), (64, "0.28.2"));
+        assert_eq!((v2.token_market.max_open_orders, v2.min_core_version.as_str()), (64, "0.31.0"));
+        assert!(v2.token_handover_fix && !n.milestone(12_949_999).token_handover_fix);
+        // SHIP-26: NFT from 13 300 000, core 0.31.0
+        assert!(!n.milestone(13_299_999).nft.enabled);
+        let nft = n.milestone(13_300_000);
+        assert!(nft.nft.enabled && nft.tokens && nft.token_market.price_per_token);
+        assert_eq!((nft.nft.mint_fee, nft.nft.transfer_fee, nft.nft.burn_fee, nft.min_core_version.as_str()), (1_000_000_000, 10_000_000, 10_000_000, "0.31.0"));
+        assert_eq!((nft.nft.max_supply, nft.nft.max_mint_per_tx, nft.nft.max_mint_per_block, nft.nft.max_per_wallet, nft.nft.pool_max_pending), (10_000, 50, 100, 10_000, 500));
+        assert_eq!((nft.nft.market, nft.nft.sell_fee, nft.nft.buy_fee, nft.nft.cancel_fee), (true, 100_000_000, 10_000_000, 10_000_000));
+        assert!(v2.pq.active);
         assert_eq!(n.milestone(12_949_999).sobj_fee(5, 0), Some(5_000_000_000));
         assert_eq!(v2.sobj_fee(5, 0), Some(50_000_000_000));
         assert_eq!(v2.sobj_fee(7, 0), Some(5_000_000_000));

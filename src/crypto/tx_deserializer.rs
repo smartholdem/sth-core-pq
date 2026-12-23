@@ -49,6 +49,9 @@ fn deserialize_type_payload(tx: &mut Transaction, r: &mut ByteReader) -> Result<
                 a.flags = Some(r.u8()?);
                 a.initial_supply = Some(r.u64_le()?);
                 a.supply_cap = Some(r.u64_le()?);
+                if a.flags.unwrap_or(0) & token::FLAG_NFT != 0 {
+                    a.royalty_bps = Some(r.u16_le()?);
+                }
             }
             token::TRANSFER => {
                 let n = r.u16_le()? as usize;
@@ -98,6 +101,34 @@ fn deserialize_type_payload(tx: &mut Transaction, r: &mut ByteReader) -> Result<
             _ => a.amount = Some(r.u64_le()?),
         }
         asset_mut(tx).extra.insert("token".into(), serde_json::to_value(a).unwrap_or_default());
+        return Ok(());
+    }
+    if tx.is_nft() {
+        use crate::models::{nft, NftAsset};
+        let mut a = NftAsset { id: r.hex(32)?, ..Default::default() };
+        let text = |r: &mut ByteReader| -> Result<Option<String>> {
+            let n = r.u8()? as usize;
+            let s = String::from_utf8_lossy(r.bytes(n)?).into_owned();
+            Ok((!s.is_empty()).then_some(s))
+        };
+        match tx.type_ {
+            nft::MINT => {
+                a.count = Some(r.u16_le()?);
+                a.recipient_id = Some(read_address(r)?);
+                a.uri = text(r)?;
+            }
+            nft::TRANSFER => {
+                a.serial = Some(r.u32_le()?);
+                a.recipient_id = Some(read_address(r)?);
+                a.memo = text(r)?;
+            }
+            nft::SELL | nft::BUY => {
+                a.serial = Some(r.u32_le()?);
+                a.price = Some(r.u64_le()?);
+            }
+            _ => a.serial = Some(r.u32_le()?),
+        }
+        asset_mut(tx).extra.insert("nft".into(), serde_json::to_value(a).unwrap_or_default());
         return Ok(());
     }
     if tx.type_group != TYPE_GROUP_CORE {

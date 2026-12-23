@@ -11,6 +11,7 @@ mod delegates;
 mod sobj;
 pub mod tokens;
 mod locks;
+pub mod nft;
 mod node;
 pub mod ntfry;
 pub(crate) mod render;
@@ -228,6 +229,14 @@ pub fn router(state: Shared) -> Router {
         .route("/api/masternodes/:id", get(sobj::masternode))
         .route("/api/wallets/:address/orders", get(tokens::wallet_orders))
         .route("/api/wallets/:address/tokens", get(tokens::wallet_tokens))
+        .route("/api/wallets/:address/nfts", get(nft::wallet_nfts))
+        .route("/api/nft/:key", get(nft::by_key))
+        .route("/api/nft/:key/items", get(nft::items))
+        .route("/api/nft/:key/orders", get(nft::orders))
+        .route("/api/wallets/:address/nft-orders", get(nft::wallet_orders))
+        .route("/api/nft/:key/:serial", get(nft::item))
+        .route("/api/nft/:key/history", get(nft::history_by_key))
+        .route("/api/nft/:key/:serial/history", get(nft::history))
         .route("/api/sobj", get(sobj::list))
         .route("/api/sobj/search", post(sobj::search))
         .route("/api/sobj/:id", get(sobj::by_id))

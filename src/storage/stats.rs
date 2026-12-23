@@ -51,6 +51,7 @@ fn describe(prefix: &str) -> &'static str {
         "to:" | "tob:" | "tos:" => "token orders",
         "tt:" => "token trades",
         "pqc:" | "pqk:" => "Quantum Shield / PQ keys",
+        "nfc:" | "nf:" | "nfw:" | "nfn:" | "nfb:" | "nfo:" | "nfs:" | "nfh:" | "nfm:" => "NFT (SHIP-26)",
         "fc:" => "finality certificates (SHIP-35)",
         "eq:" => "proven double votes (SHIP-35)",
         p if p.starts_with("meta:") => "metadata",

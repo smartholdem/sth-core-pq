@@ -185,6 +185,21 @@ fn describe(t: &Value, me: &str) -> String {
                 _ => format!("token tx type {ty}"),
             }
         }
+        (4, ty) => {
+            let (n, r) = (&t["asset"]["nft"], &t["nftResult"]);
+            let item = r["nft"].as_str().map(str::to_string).unwrap_or_else(|| format!("{}…-{}", n["id"].as_str().and_then(|i| i.get(..8)).unwrap_or("?"), n["serial"]));
+            match ty {
+                0 => format!("NFT mint ×{} {}{}", n["count"], dir(n["recipientId"].as_str().unwrap_or("?")), r["items"].as_array().and_then(|i| Some(format!("  {} … {}", i.first()?.as_str()?, i.last()?.as_str()?))).unwrap_or_default()),
+                1 => format!("NFT {item} {} {}{}", if mine { "sent" } else { "received" }, dir(n["recipientId"].as_str().unwrap_or("?")), n["memo"].as_str().map(|m| format!("  \"{m}\"")).unwrap_or_default()),
+                2 => format!("NFT {item} burned"),
+                4 => format!("NFT {item} listed for {} STH", coins(&n["price"])),
+                5 if mine => format!("NFT {item} bought for {} STH from {}", coins(&n["price"]), r["seller"].as_str().unwrap_or("the seller")),
+                5 if r["seller"] == me => format!("NFT {item} sold: received {} STH ← {sender}", coins(&r["sellerReceives"])),
+                5 => format!("royalty {} STH from the sale of NFT {item} ← {sender}", coins(&r["royalty"])),
+                6 => format!("NFT {item} listing withdrawn"),
+                _ => format!("NFT tx type {ty}"),
+            }
+        }
         (g, ty) => format!("tx group {g} type {ty}"),
     }
 }

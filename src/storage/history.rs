@@ -83,14 +83,14 @@ pub(super) fn raw_index(tree: &sled::Tree, prefix: &[u8], lo: u64, hi: u64, asce
 type Records = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The index records `write_block` produces for one block.
-fn index_records(block: &Block, network: u8, out: &mut Records) -> Result<()> {
+fn index_records(st: &Storage, block: &Block, out: &mut Records) -> Result<()> {
     let height = block.height.to_be_bytes();
     for (seq, tx) in block.transactions.iter().enumerate() {
         let Some(id) = &tx.id else { continue };
         let seq = tx.sequence.unwrap_or(seq as u32);
         out.push((prefixed(PREFIX_TX, id), height.to_vec()));
         out.push((tx_order_key(PREFIX_TX_LIST, "", block.height, seq), id.as_bytes().to_vec()));
-        for addr in tx_addresses(tx, network)? {
+        for addr in st.tx_parties(tx, block.height)? {
             out.push((tx_order_key(PREFIX_WALLET_TX, &addr, block.height, seq), id.as_bytes().to_vec()));
         }
     }
@@ -376,7 +376,7 @@ impl Storage {
                 rec[..8].copy_from_slice(&raw[..8]);
                 rec[8..].copy_from_slice(&o.to_be_bytes());
                 ids.push(rec);
-                for addr in tx_addresses(tx, self.network.pubkey_hash)? {
+                for addr in self.tx_parties(tx, block.height)? {
                     wts.push(wt_key(&addr_key(&addr).ok_or_else(|| not_moved("an address is not canonical base58check"))?, ordinal));
                 }
                 ordinal += 1;
@@ -453,7 +453,7 @@ impl Storage {
         let (mut blocks, mut records) = (Vec::with_capacity(heights.len()), Vec::new());
         for h in &heights {
             let block = self.get_block_by_height(*h)?.ok_or_else(|| Error::NotFound(format!("block {h} (transaction index move)")))?;
-            index_records(&block, self.network.pubkey_hash, &mut records)?;
+            index_records(self, &block, &mut records)?;
             blocks.push(block);
         }
         // what leaves sled must be exactly what the blocks say (and what the flat files are built from)

@@ -1,7 +1,99 @@
 # Changelog
 
-All notable changes to `sth-core` (SmartHoldem relay / delegate node in Rust). The version is bumped on every iteration.
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
+## [0.31.0]
+
+### Config
+- Default mainnet `p2p.iroh.bootstrap` now holds a single EndpointId. Existing `node.yaml` files are not rewritten.
+
+### Fixed
+- `sth-cli tx` from a PQ-locked wallet on a node with dynamic fees (SHIP-41) signed v3 core transactions with the
+  dynamic minimum + PQ surcharge; the pool refuses them (`ERR_PQ_FEE`: static fee + surcharge). v3 now uses the static fee.
+
+### Consensus SHIP-26 native NFT, mainnet milestone `nft` at height 12 920 000
+- A collection is a ticker initialised with `TokenInit` + flag bit 5 (`flags = 32`, `decimals 0`, `initialSupply 0`,
+  `supplyCap` 1..=10 000, immutable `royaltyBps` 0..=500 appended to the wire payload as u16). Items are numbered by the
+  chain (`CAT-1`, ...): `lastSerial` only grows, `liveCount` drops on burn, the cap is compared with `lastSerial`.
+- New **typeGroup 4**: `NftMint` (0, 1..=50 items to one recipient, 10 STH per item, own pointer only for a single
+  item), `NftTransfer` (1, 0.1 STH, memo ≤ 64), `NftBurn` (2, 0.1 STH). Types 3–6 reserved for the stage-2 market.
+- Limits in the milestone: 100 minted items per block (consensus; the forger skips a mint that does not fit and leaves
+  it in the pool), 10 000 items per wallet, 500 waiting items per collection in a node's pool.
+- Pointers: 1..=255 printable ASCII, `https://` | `ipfs://` | `ntfry://` only. Fungible token operations on a collection
+  are refused; a ticker with live items cannot be resigned. Stable error codes (`nft_not_active`, `not_nft_holder`, ...).
+- State lives in its own keys (`nfc:` / `nf:` / `nfw:` / `nfn:` / `nfb:`), wallet records are untouched; blocks are
+  applied in transaction order and reverted in reverse order (burned items are kept for the undo window).
+- `minCoreVersion 0.31.0` at 12 920 000. Nothing changes before that height; every delegate must upgrade first.
+
+### Consensus SHIP-26 NFT market, same milestone (`nft.market` at 12 920 000)
+- typeGroup 4: `NftSell` (4, 1 STH), `NftBuy` (5, 0.1 STH), `NftCancel` (6, 0.1 STH); type 3 stays reserved.
+- A listed item stays with the seller and is locked (no transfer / burn / second listing) until bought or withdrawn;
+  listings do not expire. The buyer's `price` must equal the asking price.
+- A purchase settles in one transaction: buyer `− price − fee`, seller `+ price − royalty`, ticker owner `+ royalty`,
+  `royalty = price × royaltyBps / 10 000` rounded down; 0 when the seller owns the collection. The recipient is the
+  ticker owner at the position of the purchase in the block.
+- New codes: `nft_listed`, `nft_not_listed`, `nft_price_invalid`, `nft_price_mismatch`, `nft_self_buy`,
+  `nft_insufficient_balance`. State: `price` in the item record, indexes `nfo:` / `nfs:`; the undo record of a
+  burn / buy / cancel is keyed by transaction index (several per item per block).
+- REST: `/api/nft/:collection/orders`, `/api/wallets/:address/nft-orders`, `listed` / `price` on items.
+  CLI: `tx nft-sell | nft-buy | nft-cancel`. Tests: `tests/nft_market.rs`.
+
+### Added NFT history, mint serials and sale income in the API (no consensus change)
+- `GET /api/nft/CAT-1/history` (`/api/nft/:collection/:serial/history`): every mint / transfer / sell / buy / cancel /
+  burn of an item with addresses, price, royalty and payout; kept after a burn. Index `nfh:`.
+- Confirmed transactions carry `nftResult`: the serial range and item ids of an `NftMint` (index `nfm:`), the seller,
+  royalty recipient and payout of an `NftBuy`.
+- An `NftBuy` is listed in the transaction history of its seller and royalty recipient (`/wallets/:a/transactions`,
+  `/transactions/received`, `?recipientId=`, iroh wallet subscriptions); the cold transaction index follows.
+- CLI: `tx nft-init --royalty-percent 2.5` (0..=5, two decimals) next to `--royalty-bps`.
+- Docs: `CLI.md` got a full NFT section (collection description through `token-meta`, metadata pointers, market).
+- Nodes build these records while applying blocks, i.e. from the NFT activation on; blocks applied by an older
+  0.31.0 build on a test network have none.
+
+### Consensus token registry follows the ticker, milestone `tokenHandoverFix` at height 12 950 000
+- The registry entry of a token (supply, manifest) lives in the owner's wallet. When the ticker changed hands in the
+  same block / sync batch as a mint, burn or manifest update, the change was applied to the wrong wallet:
+  a mint by the old owner or a burn after the handover was **lost from the supply** (balances no longer added up to it),
+  a manifest published just before the handover was lost, a ticker handed there and back in one batch **lost its token
+  entry**, and "receive -> mint -> hand on" in one block could not be written at all. The result of a burn also depended
+  on whether a node got the blocks one by one or in a sync batch.
+- From the milestone the entry moves with its pending changes and the owner inside the batch wins over the stored one.
+  Below the height the old arithmetic is kept bit for bit (the existing chain replays to the same state).
+- `minCoreVersion` of the 12 950 000 milestone is now **0.31.0** (was 0.30.4): every delegate needs this build
+  before that height, not only before the NFT height.
+
+### Fixed a pool transaction that is invalid only inside the block no longer costs the slot
+- The pool validates against the chain state, so two transactions can each be valid and still conflict in one block
+  (hand a ticker over, then mint with the next nonce). The delegate used to build the block, fail its own validation,
+  skip the slot and keep the transaction and so did every next delegate.
+- Now (`delegate::block_builder::forge_and_apply`) the transactions named by the validation error are dropped from the
+  pool and the block is rebuilt in the same slot (up to 16 times). If no transaction can be blamed, an empty block is
+  forged and the selection dropped but only if the empty block is accepted, so a failure unrelated to transactions
+  drops nothing. Not a consensus change. Tests: `tests/token_handover.rs`.
+
+### Added
+- REST: `/api/nft/:collection`, `/api/nft/CAT-1`, `/api/nft/:collection/:serial`, `/api/nft/:collection/items`,
+  `/api/wallets/:address/nfts`; `nft: true` in `/api/tokens*`; `constants.nft` in `/api/node/configuration`.
+- CLI: `tx nft-init | nft-mint | nft-transfer | nft-burn` (`sth-core` and `sth-cli`).
+- Pool policy: a mint is refused while its ticker is on sale or being transferred (the block could become invalid).
+- `Storage::nft_audit()` full consistency check of the NFT state; `db-stats` knows the new prefixes.
+- Docs: `docs/SHIPs/SHIP-26.md` (rewritten, measured sizes). Tests: `tests/nft.rs`, `tests/nft_adversarial.rs`.
+- `tx ...`: when the node refuses a transaction the error now carries its reason (`... not accepted by the node: <type> <message>`).
+
+## [0.30.4]
+
+### Consensus Quantum Shield B on mainnet at height 12 900 000
+- `network/mainnet/milestones.json`: `pq { active: true, feePerByte: 10000, commitmentGrace: 86400 }` at 12 900 000,
+  `minCoreVersion` 0.30.4 (also for the 12 900 000 entry). All forging delegates must run 0.30.4+ before that height.
+
+### Added `sth-cli tx second-signature`
+- Legacy v2 second-signature registration (type 1, secp256k1 key from `--second-passphrase`), fee `secondSignature`.
+
+### Added `remote_lists`: mainnet lists from github merged at start (memory only)
+- At start a mainnet node fetches `smartholdem/data` -> `mainnet/ids.json` (iroh EndpointIds) and `mainnet/n.json`
+  (fraud wallets) and merges them into `p2p.iroh.bootstrap` (remote ids first, then the configured ones) and
+  `mempool.antispam.deny_wallets`. Duplicates are dropped (hex / z-base-32 / `id@ip:port` of one node = one entry),
+  invalid ids / addresses are skipped, the node's own EndpointId is never dialed. Nothing is written to `node.yaml`.
+- A failed download (8s timeout, non-200, bad JSON, > 1 MiB) only logs a warning the node starts with its config.
+- `remote_lists: {enabled, iroh_ids_url, deny_wallets_url, timeout_secs}`; `enabled: false` or an empty URL = off.
 
 ## [0.29.2]
 

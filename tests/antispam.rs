@@ -130,3 +130,41 @@ async fn replace_by_fee_evicts_cheapest_last_nonce_when_pool_is_full() {
     let (r, e) = p.add_many(vec![transfer(&carol, 1, &to, FEE)]).await;
     assert_eq!(r.invalid.len(), 1, "{e:?}");
 }
+
+/// `deny_wallets`: the pool refuses a denied address as sender or recipient (any origin, even with antispam off).
+#[tokio::test]
+async fn denied_wallets_are_never_served_by_this_pool() {
+    let network = Network::mainnet();
+    let storage = Arc::new(Storage::temporary(network.clone()).unwrap());
+    sth_core::genesis::ensure_genesis(&storage, &network).unwrap();
+    let (bad, bad_addr) = funded(&storage, "denied wallet");
+    let (good, _) = funded(&storage, "good wallet");
+    let carol = KeyPair::from_passphrase("carol").unwrap().address(63).unwrap();
+    let cfg = AntiSpamConfig { enabled: false, deny_wallets: vec![format!(" {bad_addr} ")], ..AntiSpamConfig::default() };
+    let p = pool(&storage, 100, cfg);
+
+    let (r, e) = p.add_many(vec![transfer(&bad, 1, &carol, FEE)]).await;
+    assert!(r.accept.is_empty());
+    let err = e.values().next().unwrap();
+    assert_eq!(err.type_, "ERR_DENIED_WALLET");
+    assert!(err.message.contains(&bad_addr), "{}", err.message);
+    let (r, e) = p.add_many_from(vec![transfer(&good, 1, &bad_addr, FEE)], &TxOrigin::IrohPeer("peer".into())).await;
+    assert!(r.accept.is_empty() && e.values().next().unwrap().type_ == "ERR_DENIED_WALLET", "recipient denied too");
+    assert!(!p.antispam().is_banned("peer"), "relaying such a transaction never bans the peer");
+    let (r, e) = p.add_many(vec![transfer(&good, 1, &carol, FEE)]).await;
+    assert_eq!(r.accept.len(), 1, "other wallets unaffected: {e:?}");
+    assert_eq!(p.antispam().counters().denied, 2);
+}
+
+/// The built-in deny list works with an empty `deny_wallets` (existing configs are covered too).
+#[tokio::test]
+async fn builtin_denied_wallet_is_refused_without_config() {
+    let network = Network::mainnet();
+    let storage = Arc::new(Storage::temporary(network.clone()).unwrap());
+    sth_core::genesis::ensure_genesis(&storage, &network).unwrap();
+    let (good, _) = funded(&storage, "good wallet 2");
+    let p = pool(&storage, 100, AntiSpamConfig::default());
+    let (r, e) = p.add_many(vec![transfer(&good, 1, sth_core::antispam::BUILTIN_DENY_WALLETS[0], FEE)]).await;
+    assert!(r.accept.is_empty());
+    assert_eq!(e.values().next().unwrap().type_, "ERR_DENIED_WALLET");
+}

@@ -344,6 +344,12 @@ enum SnapshotCmd {
         #[arg(long)]
         end: Option<u64>,
     },
+    /// Pack this node's database as `<out>/data.tgz` + `data.tgz.sha256` + `data.tgz.json` — the ready snapshot new
+    /// nodes install at first start (`sync.bootstrap_data`). Stop the node first (the database lock is held while packing).
+    Publish {
+        #[arg(long, default_value = "./publish")]
+        out: PathBuf,
+    },
     /// Import a dump (folder or .tgz) into the local database (resumable).
     Import {
         path: PathBuf,
@@ -746,6 +752,7 @@ async fn async_main() -> anyhow::Result<()> {
             }
             if let Some(d) = &from_dump {
                 cfg.sync.bootstrap_snapshot = d.clone();
+                cfg.sync.bootstrap_data.clear();
             }
             if fast_import {
                 cfg.sync.fast_import = true;
@@ -861,6 +868,14 @@ async fn async_main() -> anyhow::Result<()> {
                 let tgz = tokio::task::spawn_blocking(move || snapshot::dump(&storage, &out, end, Some(&pb))).await??;
                 let size = std::fs::metadata(&tgz).map(|m| m.len() / 1_000_000).unwrap_or(0);
                 println!("snapshot written: {} ({size} MB) — serve the folder over HTTP (nginx/python3 -m http.server) and point other nodes' sync.bootstrap_snapshot at it, or copy the .tgz and run `sth-core snapshot import <file>`", tgz.display());
+            }
+            SnapshotCmd::Publish { out } => {
+                let storage = Storage::open_full(&db_path, network.clone(), base_cfg.storage_options(false))
+                    .map_err(|e| sth_core::error::Error::Sync(format!("cannot open the database — stop the node first ({e})")))?;
+                let data = db_path.clone();
+                let p = tokio::task::spawn_blocking(move || sth_core::data_snapshot::publish(&storage, &data, &out, quiet)).await??;
+                println!("published {} ({} MB) at height {} ({})", p.archive.display(), p.bytes / 1_048_576, p.height, p.block_id);
+                println!("sha256 {}  — upload data.tgz and data.tgz.sha256 to the download folder (e.g. http://smartholdem.io/download/snapshot/)", p.sha256);
             }
             SnapshotCmd::Download { base_url, out } => {
                 let pb = download_bar()?;

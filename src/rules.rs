@@ -135,6 +135,7 @@ pub fn check_sobj(
     name_taken: impl Fn(&str, u8) -> bool,
     lookup: impl Fn(&str) -> Option<(String, crate::storage::SmartObject)>,
     token_supply: impl Fn(&str) -> Option<u64>,
+    nft_live: impl Fn(&str) -> u32,
 ) -> Result<(), String> {
     let e = check_sobj_format(tx, ms)?;
     let id = tx.id.as_deref().ok_or("SmartObject: transaction without id")?;
@@ -227,6 +228,9 @@ pub fn check_sobj(
                 return Err("SmartObjectWrongSubTypeError".into());
             }
             // resign guard: a type-5 registry with a live token cannot be orphaned
+            if e.action == crate::models::sobj::ACTION_RESIGN && rec.type_ == crate::models::token::TICKER_SOBJ_TYPE && nft_live(reg) > 0 {
+                return Err("collection_not_empty: the collection still has live items — burn them before resigning its ticker".into());
+            }
             if e.action == crate::models::sobj::ACTION_RESIGN && rec.type_ == crate::models::token::TICKER_SOBJ_TYPE && token_supply(reg).is_some_and(|s| s > 0) {
                 return Err("TokenSmartObjectStillActiveError: the token has live supply — burn it to 0 before resigning its registry".into());
             }
@@ -259,13 +263,23 @@ pub fn check_token_format(tx: &Transaction, ms: &crate::config::Milestone) -> Re
             if d > token::MAX_DECIMALS {
                 return Err("TokenDecimalsInvalidError: decimals must be 0..=8".into());
             }
-            if fl & !(token::FLAG_MINTABLE | token::FLAG_BURNABLE | token::FLAG_FROZEN_CAP) != 0 {
+            if fl & token::FLAG_NFT != 0 {
+                // SHIP-26 collection: decimals 0, no fungible supply, cap = collection size, immutable royalty
+                if !ms.nft.enabled {
+                    return Err("nft_not_active: NFT collections need milestone nft.enabled (SHIP-26)".into());
+                }
+                let royalty_ok = a.royalty_bps.is_some_and(|r| r <= crate::models::nft::MAX_ROYALTY_BPS);
+                if fl != token::FLAG_NFT || d != 0 || init != 0 || cap == 0 || cap > ms.nft.max_supply as u64 || !royalty_ok {
+                    return Err(format!("nft_init_invalid: a collection needs flags = {}, decimals 0, initialSupply 0, supplyCap 1..={}, royaltyBps 0..={}", token::FLAG_NFT, ms.nft.max_supply, crate::models::nft::MAX_ROYALTY_BPS));
+                }
+            } else if fl & !(token::FLAG_MINTABLE | token::FLAG_BURNABLE | token::FLAG_FROZEN_CAP) != 0 {
                 return Err("TokenFlagsInvalidError: reserved flag bits set".into());
-            }
-            if init == 0 || init > cap {
+            } else if ms.nft.enabled && a.royalty_bps.is_some() {
+                return Err("nft_init_invalid: royaltyBps is only valid with the NFT flag".into());
+            } else if init == 0 || init > cap {
                 return Err("TokenSupplyInvalidError: 0 < initialSupply <= supplyCap".into());
             }
-            if fl & token::FLAG_MINTABLE == 0 && init != cap {
+            if fl & (token::FLAG_MINTABLE | token::FLAG_NFT) == 0 && init != cap {
                 return Err("TokenSupplyInvalidError: non-mintable token must have initialSupply == supplyCap".into());
             }
             f.init
@@ -440,6 +454,10 @@ pub const MAX_OPEN_ORDERS: usize = 64;
 /// Wallet-aware token checks (legacy `throwIfCannotBeApplied` analogue). `sender` is the tx sender address.
 pub fn check_token(tx: &Transaction, a: &crate::models::TokenAsset, sender: &str, view: &dyn TokenView) -> Result<(), String> {
     use crate::models::token;
+    // SHIP-26: a collection has no fungible amount — its items move only through typeGroup 4
+    if matches!(tx.type_, token::TRANSFER | token::MINT | token::BURN | token::SELL | token::SELL_V2) && view.token_state(&a.id).is_some_and(|st| st.flags & token::FLAG_NFT != 0) {
+        return Err("fungible_op_on_nft: the token is an NFT collection, use the NFT transactions (typeGroup 4)".into());
+    }
     match tx.type_ {
         token::SELL | token::SELL_V2 => {
             let st = view.token_state(&a.id).ok_or("TokenNotFoundError")?;
@@ -486,6 +504,9 @@ pub fn check_token(tx: &Transaction, a: &crate::models::TokenAsset, sender: &str
                 return Err("TokenNotSmartObjectOwnerError: only the sObject registrant can initialize the token".into());
             }
             if !ticker_ok(&name) {
+                if a.flags.unwrap_or(0) & token::FLAG_NFT != 0 {
+                    return Err("nft_ticker_invalid: a collection ticker must match ^[A-Z0-9]{3,10}$ (no hyphen)".into());
+                }
                 return Err("TokenSymbolInvalidError: ticker must match ^[A-Z0-9]{3,10}$".into());
             }
             if view.token_state(&a.id).is_some() {

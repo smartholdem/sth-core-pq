@@ -74,6 +74,23 @@ pub fn block_json(st: &AppState, block: &Block, raw: bool, tip: u64) -> Result<V
     }))
 }
 
+/// What the chain decided for a confirmed NFT transaction: the serials of a mint, the payout of a purchase.
+fn nft_result(st: &AppState, tx: &Transaction, height: u64) -> Result<Option<Value>, ApiError> {
+    use crate::models::nft;
+    let Some(a) = tx.nft_asset().filter(|_| matches!(tx.type_, nft::MINT | nft::BUY)) else { return Ok(None) };
+    let (Some(tx_id), Some(symbol)) = (tx.id.as_deref(), st.storage.token_state(&a.id)?.map(|t| t.symbol)) else { return Ok(None) };
+    if tx.type_ == nft::MINT {
+        let Some(first) = st.storage.nft_mint_first_serial(tx_id)? else { return Ok(None) };
+        let last = first + (a.count.unwrap_or(1) as u32).max(1) - 1;
+        let items: Vec<String> = (first..=last).map(|s| format!("{symbol}-{s}")).collect();
+        return Ok(Some(json!({ "collection": symbol, "firstSerial": first, "lastSerial": last, "items": items })));
+    }
+    let serial = a.serial.unwrap_or(0);
+    let Some(e) = st.storage.nft_event_of(&a.id, serial, height, tx_id)? else { return Ok(None) };
+    let (price, royalty) = (e.price.unwrap_or(0), e.royalty.unwrap_or(0));
+    Ok(Some(json!({ "collection": symbol, "nft": format!("{symbol}-{serial}"), "seller": e.from, "buyer": e.to, "price": price.to_string(), "royalty": royalty.to_string(), "royaltyRecipient": e.royalty_recipient, "sellerReceives": (price - royalty).to_string() })))
+}
+
 pub fn tx_json(st: &AppState, tx: &Transaction, block_ts: Option<u32>, raw: bool, tip: u64) -> Result<Value, ApiError> {
     if raw {
         return Ok(serde_json::to_value(tx).map_err(Error::Json)?);
@@ -108,6 +125,9 @@ pub fn tx_json(st: &AppState, tx: &Transaction, block_ts: Option<u32>, raw: bool
     }
     if let Some(a) = &tx.asset {
         v.insert("asset".into(), serde_json::to_value(a).map_err(Error::Json)?);
+    }
+    if let Some(r) = tx.block_height.and_then(|h| nft_result(st, tx, h).transpose()) {
+        v.insert("nftResult".into(), r?);
     }
     match (tx.block_height, block_ts) {
         (Some(h), Some(ts)) => {

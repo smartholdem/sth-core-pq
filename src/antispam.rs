@@ -27,13 +27,17 @@ pub struct AntiSpamConfig {
     pub replace_by_fee: bool,
     /// Peers whose transactions are always dropped (IP or EndpointId).
     pub deny_peers: Vec<String>,
+    /// Wallet addresses this pool never serves: a transaction is refused (`ERR_DENIED_WALLET`) when one of them is the
+    /// sender or a recipient. Pool policy only — blocks of other delegates carrying such transactions stay valid.
+    /// Applies even with `enabled: false`.
+    pub deny_wallets: Vec<String>,
     /// Alert `spam-wave` when more than this many transactions are dropped within one minute (0 = off).
     pub alert_drops_per_min: u64,
 }
 
 impl Default for AntiSpamConfig {
     fn default() -> Self {
-        Self { enabled: true, max_per_sender: 64, max_bytes_per_sender: 65_536, peer_tx_per_min: 600, peer_invalid_per_min: 20, ban_secs: 3600, replace_by_fee: true, deny_peers: Vec::new(), alert_drops_per_min: 500 }
+        Self { enabled: true, max_per_sender: 64, max_bytes_per_sender: 65_536, peer_tx_per_min: 600, peer_invalid_per_min: 20, ban_secs: 3600, replace_by_fee: true, deny_peers: Vec::new(), deny_wallets: Vec::new(), alert_drops_per_min: 500 }
     }
 }
 
@@ -53,6 +57,20 @@ impl TxOrigin {
         match self {
             TxOrigin::Local => None,
             TxOrigin::LegacyPeer(p) | TxOrigin::IrohPeer(p) => Some(p),
+        }
+    }
+}
+
+/// Wallets no PQ Core pool serves, whatever `deny_wallets` says (addresses collecting coins drained from compromised
+/// wallets, Dec 2026). Pool policy like `deny_wallets`: blocks of other delegates stay valid.
+pub const BUILTIN_DENY_WALLETS: &[&str] = &["SWDEQ3sASZAE1rUkB3zsqSJA4UXEiuNenn"];
+
+impl std::fmt::Display for TxOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TxOrigin::Local => f.write_str("local API / wallet"),
+            TxOrigin::LegacyPeer(ip) => write!(f, "legacy peer {ip}"),
+            TxOrigin::IrohPeer(id) => write!(f, "iroh peer {id}"),
         }
     }
 }
@@ -202,6 +220,20 @@ impl AntiSpam {
     pub fn is_banned(&self, peer: &str) -> bool {
         let now = Instant::now();
         self.peers.lock().unwrap_or_else(|e| e.into_inner()).get(peer).is_some_and(|w| w.banned_until.is_some_and(|t| t > now))
+    }
+
+    /// Operator deny list of wallets (sender or any recipient) plus the built-in [`BUILTIN_DENY_WALLETS`].
+    pub fn check_wallets<'a>(&self, sender: &str, mut recipients: impl Iterator<Item = &'a str>) -> std::result::Result<(), (String, String)> {
+        let denied = |a: &str| BUILTIN_DENY_WALLETS.contains(&a) || self.cfg.deny_wallets.iter().any(|d| d.trim() == a);
+        let hit = if denied(sender) { Some(sender) } else { recipients.find(|r| denied(r)) };
+        match hit {
+            None => Ok(()),
+            Some(a) => {
+                self.denied.fetch_add(1, Ordering::Relaxed);
+                self.drop_n(1);
+                Err(("ERR_DENIED_WALLET".into(), format!("Wallet {a} is not served by this node (mempool.antispam.deny_wallets)")))
+            }
+        }
     }
 
     /// Per-sender cap check: `pending` / `pending_bytes` = what the sender already holds in the pool.

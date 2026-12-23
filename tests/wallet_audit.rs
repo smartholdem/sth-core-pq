@@ -132,6 +132,24 @@ fn concurrent_apply_of_the_same_block_is_booked_once() {
     assert_eq!((w.nonce, w.balance), (0, 100_000_000_000));
 }
 
+/// A catch-up loop with an old tip re-offers a block another path already applied: it must get `StaleTip`, not a
+/// stateful-rule error caused by the block's own effects (a light node blamed its peer with SmartObjectAlreadyRegistered).
+#[test]
+fn stale_caller_tip_is_reported_as_stale_not_invalid() {
+    let network = Network::mainnet();
+    let storage = Storage::temporary(network.clone()).unwrap();
+    sth_core::genesis::ensure_genesis(&storage, &network).unwrap();
+    let (alice, bob, forger) = (KeyPair::from_passphrase("alice").unwrap(), KeyPair::from_passphrase("bob").unwrap(), KeyPair::from_passphrase("forger").unwrap());
+    storage.update_wallet_state(&alice.address(63).unwrap(), 100_000_000_000, 0).unwrap();
+    let genesis = sth_core::genesis::mainnet_block().unwrap();
+    let b2 = forge_block(&network, &forger, &genesis, slot_start(1, 8), vec![transfer(&alice, 1, &bob.address(63).unwrap(), 1_000_000_000)]).unwrap();
+    let tip = ChainTip { height: 1, id: Some(network.genesis_block_id.clone()) };
+    sth_core::sync::apply_blocks(&storage, &network, std::slice::from_ref(&b2), tip.clone(), true).unwrap();
+    let again = sth_core::sync::apply_blocks(&storage, &network, &[b2], tip, true);
+    assert!(matches!(again, Err(sth_core::error::Error::StaleTip(_))), "{again:?}");
+}
+
+
 /// forge → the network orphans our block → fork rollback → the network's branch is applied: nonce / balance of every
 /// wallet must match the chain history afterwards (regression for the drift found on mainnet).
 #[test]

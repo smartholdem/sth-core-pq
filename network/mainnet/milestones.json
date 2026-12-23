@@ -63,13 +63,42 @@
         "minCoreVersion": "0.25.50"
     },
     {
-        "height": 12950000,
+        "height": 12900000,
+        "pq": {
+            "active": true,
+            "feePerByte": 10000,
+            "commitmentGrace": 86400
+        },
+        "minCoreVersion": "0.30.4"
+    },
+    {
+        "height": 12910000,
         "tokenMarket": {
             "pricePerToken": true
         },
         "sobjFees": {
             "tickerRegister": "50000000000"
         },
-        "minCoreVersion": "0.28.2"
+        "tokenHandoverFix": true,
+        "minCoreVersion": "0.31.0"
+    },
+    {
+        "height": 12920000,
+        "nft": {
+            "enabled": true,
+            "mintFee": 1000000000,
+            "transferFee": 10000000,
+            "burnFee": 10000000,
+            "maxSupply": 10000,
+            "maxMintPerTx": 50,
+            "maxMintPerBlock": 100,
+            "maxPerWallet": 10000,
+            "poolMaxPending": 500,
+            "market": true,
+            "sellFee": 100000000,
+            "buyFee": 10000000,
+            "cancelFee": 10000000
+        },
+        "minCoreVersion": "0.31.0"
     }
 ]

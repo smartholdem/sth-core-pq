@@ -2,7 +2,7 @@
 use sth_core::crypto::pq::{self, PqKeyPair};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Deterministic PQ key: same passphrase → same key on every device
+    // Deterministic PQ key: same passphrase -> same key on every device
     let delegate = PqKeyPair::from_passphrase("delegate second passphrase");
     let public_key = delegate.public_key(); // 1 312 bytes
 

@@ -45,6 +45,25 @@ pub struct NodeConfig {
     pub mempool: MempoolConfig,
     pub delegate: DelegateConfig,
     pub alerts: AlertsConfig,
+    /// Mainnet lists fetched at start and merged in memory only (see `remote_lists`).
+    pub remote_lists: RemoteListsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RemoteListsConfig {
+    pub enabled: bool,
+    /// JSON array of iroh EndpointIds → added to `p2p.iroh.bootstrap`. Empty = skip.
+    pub iroh_ids_url: String,
+    /// JSON array of fraud wallet addresses → added to `mempool.antispam.deny_wallets`. Empty = skip.
+    pub deny_wallets_url: String,
+    pub timeout_secs: u64,
+}
+
+impl Default for RemoteListsConfig {
+    fn default() -> Self {
+        Self { enabled: true, iroh_ids_url: crate::remote_lists::DEFAULT_IROH_IDS_URL.into(), deny_wallets_url: crate::remote_lists::DEFAULT_DENY_WALLETS_URL.into(), timeout_secs: 8 }
+    }
 }
 
 /// Operator alerts (Telegram / JSON webhook) for CHAIN STALLED, fork rollbacks and audit drift. Off unless a target is set.
@@ -199,6 +218,9 @@ pub struct SyncSection {
     pub rest_nodes: Vec<String>,
     pub verify_blocks: bool,
     pub concurrency: usize,
+    /// Ready database (`.tgz` of a `data` folder, current layout) installed when `db_path` holds no database yet;
+    /// empty = skip. Tried before `bootstrap_snapshot`.
+    pub bootstrap_data: String,
     /// Snapshot used when the database is empty: a dump path, `latest`, or empty to skip.
     pub bootstrap_snapshot: String,
     pub fast_import: bool,
@@ -260,11 +282,7 @@ pub struct IrohConfig {
 }
 
 /// Mainnet PQ nodes every new node dials first (`sth-core init` writes them into node.yaml; edit for other networks).
-pub const MAINNET_IROH_BOOTSTRAP: [&str; 3] = [
-    "747a93f8d56d361ba01a56265b1f10e746d7ab1962ee01189c43fae15481d4a0",
-    "d8c32e15974a4197f16d61b7cc03e4be4338cde2deca6310589584adbc465bf6",
-    "9906e9f29cf841b8699b65ed2c27c27db90feb2ffdfa223f25925901ef79ae3f",
-];
+pub const MAINNET_IROH_BOOTSTRAP: [&str; 1] = ["d8c32e15974a4197f16d61b7cc03e4be4338cde2deca6310589584adbc465bf6"];
 
 impl Default for IrohConfig {
     fn default() -> Self {
@@ -546,6 +564,7 @@ impl Default for NodeConfig {
             mempool: MempoolConfig::default(),
             delegate: DelegateConfig::default(),
             alerts: AlertsConfig::default(),
+            remote_lists: RemoteListsConfig::default(),
         }
     }
 }
@@ -562,6 +581,7 @@ impl Default for SyncSection {
             rest_nodes: crate::sync::NODES.iter().map(|s| s.to_string()).collect(),
             verify_blocks: true,
             concurrency: 8,
+            bootstrap_data: crate::data_snapshot::DEFAULT_DATA_SNAPSHOT_URL.into(),
             bootstrap_snapshot: "latest".into(),
             fast_import: true,
             snapshot_dir: "./snapshots".into(),
@@ -760,7 +780,9 @@ impl NodeConfig {
              #          page_metrics: true serves the operator dashboard at http://host:port/ — or on its own address\n\
              #          with metrics_listen: \"0.0.0.0:4888\" (page + /api/ntfry/* only, safe to expose).\n\
              #          cors_origins: [] = CORS off (default); [\"http://localhost:3000\"] allows a browser app, [\"*\"] = any origin.\n\
-             # sync:    legacy REST bootstrap nodes; bootstrap_snapshot is used only while the database is empty\n\
+             # sync:    legacy REST bootstrap nodes. While the database is empty: bootstrap_data (a .tgz of a ready `data`\n\
+             #          folder, downloaded resumably and unpacked — no conversion; empty skips) is installed first,\n\
+             #          otherwise bootstrap_snapshot is imported\n\
              #          (`latest` downloads from https://snapshots.smartholdem.io/, a path imports a local dump, empty skips).\n\
              # p2p:     legacy_enabled follows the chain through port 4001 (IP peers) with parallel_peers ranges in flight;\n\
              #          relay_fanout peers receive every accepted transaction.\n\
@@ -809,7 +831,14 @@ impl NodeConfig {
              #          peer_tx_per_min = budget per legacy IP / iroh EndpointId (rest of a batch dropped); peer_invalid_per_min\n\
              #          bad signatures / bytes (not nonces) before the peer is banned for ban_secs; replace_by_fee = on a full pool a higher\n\
              #          fee-per-byte evicts the cheapest pending; deny_peers = IPs / EndpointIds always dropped;\n\
+             #          deny_wallets = addresses never served (sender or recipient → ERR_DENIED_WALLET, pool only, not consensus);\n\
              #          alert_drops_per_min → alert `spam-wave`. Metrics: mempool.antispam {{dropped, banned[], topSenders[]}}.\n\
+             # remote_lists (mainnet only): fetched once at start and merged IN MEMORY (node.yaml is never rewritten, a failed
+\
+             #          download = a warning): iroh_ids_url → p2p.iroh.bootstrap, deny_wallets_url → mempool.antispam.deny_wallets;
+\
+             #          duplicates dropped. enabled: false or an empty URL turns it off.
+\
              # alerts:  operator notifications (CHAIN STALLED / recovered, fork rollbacks, audit-all drift): telegram_bot_token +\n\
              #          telegram_chat_id and/or webhook_url (POST JSON {{kind,text,at}}); cooldown_secs between repeats of one kind;\n\
              #          node_name = this server's name in every message (default: hostname) — tells nodes apart in one chat.\n\

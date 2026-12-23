@@ -26,6 +26,7 @@ pub fn token_json(st: &Shared, id: &str, t: &TokenState) -> Value {
         "id": id, "symbol": t.symbol, "decimals": t.decimals, "flags": t.flags,
         "mintable": t.flags & crate::models::token::FLAG_MINTABLE != 0,
         "burnable": t.flags & crate::models::token::FLAG_BURNABLE != 0,
+        "nft": t.flags & crate::models::token::FLAG_NFT != 0,
         "supply": t.supply.to_string(), "supplyCap": t.supply_cap.to_string(),
         "owner": t.owner, "initHeight": t.init_height, "sobj": sobj,
         "meta": meta_json(id, t),
@@ -46,7 +47,7 @@ pub async fn logo(State(st): State<Shared>, Path(key): Path<String>) -> Result<a
     Ok((headers, bytes).into_response())
 }
 
-fn resolve(st: &Shared, key: &str) -> Result<(String, TokenState), super::ApiError> {
+pub(super) fn resolve(st: &Shared, key: &str) -> Result<(String, TokenState), super::ApiError> {
     let id = if key.len() == 64 { key.to_string() } else { st.storage.token_id_by_symbol(&key.to_uppercase())?.ok_or_else(|| not_found("Token"))? };
     let t = st.storage.token_state(&id)?.ok_or_else(|| not_found("Token"))?;
     Ok((id, t))

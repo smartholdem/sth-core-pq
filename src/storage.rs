@@ -34,7 +34,9 @@ use std::path::Path;
 mod cold;
 mod history;
 mod light;
+mod nft;
 mod stats;
+pub use nft::{NftCollection, NftItem};
 pub use cold::{ColdOptions, ColdStatus};
 pub use light::{LightStatus, LIGHT_MIN_KEEP};
 pub use stats::{DbStats, PrefixStat};
@@ -472,6 +474,19 @@ impl WalletState {
     }
 }
 
+/// SHIP-26 state changed earlier in the batch that the STH legs of a purchase depend on (seller, price, royalty).
+#[derive(Default)]
+struct NftBatch {
+    /// (collection, serial) → (holder, asking price); `None` = burned.
+    items: HashMap<(String, u32), Option<(String, Option<u64>)>>,
+    last_serial: HashMap<String, u32>,
+    /// collection → ticker owner after the handovers of the batch.
+    owners: HashMap<String, String>,
+    royalty: HashMap<String, u16>,
+    /// Purchases of the batch for the item history: tx id → (royalty, recipient).
+    sales: nft::NftSales,
+}
+
 /// Accumulated per-address changes produced by one block.
 #[derive(Debug, Default, Clone)]
 struct WalletDelta {
@@ -607,6 +622,9 @@ pub fn tx_addresses(tx: &Transaction, network: u8) -> Result<Vec<String>> {
     }
     if let Some(e) = tx.sobj_asset() {
         out.extend(e.recipient_id.clone());
+    }
+    if let Some(a) = tx.nft_asset() {
+        out.extend(a.recipient_id.clone());
     }
     out.sort();
     out.dedup();
@@ -1922,8 +1940,9 @@ impl Storage {
         }
         let batch: Vec<&Block> = prepared.iter().map(|(b, _)| b).collect();
         let mut deltas: BTreeMap<String, WalletDelta> = BTreeMap::new();
+        let mut nft_batch = NftBatch::default();
         for block in &batch {
-            self.accumulate_deltas(block, &batch, &mut deltas)?;
+            self.accumulate_deltas(block, &batch, &mut deltas, &mut nft_batch)?;
         }
         self.tree
             .transaction(|t| {
@@ -1931,6 +1950,7 @@ impl Storage {
                 let mut undo: UndoRecord = Vec::new();
                 Self::write_wallets_undo(t, &deltas, undo_on.then_some(&mut undo))?;
                 for (block, encoded) in &prepared {
+                    Self::nft_apply_block(t, block, self.network.pubkey_hash, undo_on, &nft_batch.sales)?;
                     Self::write_block(t, block, encoded, self.network.pubkey_hash)?;
                 }
                 if undo_on {
@@ -1946,6 +1966,7 @@ impl Storage {
             .map_err(map_tx_err)?;
         self.bump();
         if let Some((last, _)) = prepared.last() {
+            self.nft_prune_burned(last.height);
             self.snapshot_round_if_boundary(last.height)?;
         }
         // missed-slot statistics (never fail a block apply over them)
@@ -2057,6 +2078,7 @@ impl Storage {
                         prev_owner.insert(id.clone(), address.clone());
                     }
                 }
+                Self::nft_revert_block(t, &block, net)?;
                 // SHIP-43 orders, newest transaction first: sell → drop the record, buy → un-fill, cancel → reopen
                 for (tx_index, tx) in block.transactions.iter().enumerate().rev().filter(|(_, t)| t.type_group == crate::models::TYPE_GROUP_TOKEN) {
                     let Some(a) = tx.token_asset() else { continue };
@@ -2482,11 +2504,64 @@ impl Storage {
         self.get_transaction(id)
     }
 
+    /// Follow one NFT transaction through the batch; a purchase moves STH: buyer → seller, royalty → ticker owner.
+    fn nft_batch_step(&self, tx_id: Option<&str>, type_: u16, a: &crate::models::NftAsset, sender: &str, deltas: &mut BTreeMap<String, WalletDelta>, nft: &mut NftBatch) -> Result<()> {
+        use crate::models::nft as n;
+        if type_ == n::MINT {
+            let last = match nft.last_serial.get(&a.id) {
+                Some(l) => *l,
+                None => self.nft_collection(&a.id)?.map_or(0, |c| c.last_serial),
+            };
+            let count = a.count.unwrap_or(0) as u32;
+            for serial in last + 1..=last + count {
+                nft.items.insert((a.id.clone(), serial), Some((a.recipient_id.clone().unwrap_or_default(), None)));
+            }
+            nft.last_serial.insert(a.id.clone(), last + count);
+            return Ok(());
+        }
+        let key = (a.id.clone(), a.serial.unwrap_or(0));
+        let current = match nft.items.get(&key) {
+            Some(i) => i.clone(),
+            None => self.nft_item(&key.0, key.1)?.map(|i| (i.holder, i.price)),
+        };
+        let (holder, price) = current.ok_or_else(|| Error::Sync(format!("nft_not_found: item {}:{}", key.0, key.1)))?;
+        let next = match type_ {
+            n::TRANSFER => Some((a.recipient_id.clone().unwrap_or_default(), None)),
+            n::SELL => Some((holder, a.price)),
+            n::CANCEL => Some((holder, None)),
+            n::BUY => {
+                let price = price.ok_or_else(|| Error::Sync(format!("nft_not_listed: item {}:{}", key.0, key.1)))?;
+                let owner = match nft.owners.get(&a.id) {
+                    Some(o) => Some(o.clone()),
+                    None => self.token_owner(&a.id)?,
+                };
+                let bps = match nft.royalty.get(&a.id) {
+                    Some(b) => *b,
+                    None => self.nft_collection(&a.id)?.map_or(0, |c| c.royalty_bps),
+                };
+                let royalty = crate::nft::royalty(price, bps, &holder, owner.as_deref());
+                if let Some(id) = tx_id {
+                    nft.sales.insert(id.to_string(), (royalty, owner.clone().filter(|_| royalty > 0)));
+                }
+                deltas.entry(sender.to_string()).or_default().balance -= price as i128;
+                deltas.entry(holder).or_default().balance += (price - royalty) as i128;
+                if let (Some(owner), true) = (owner, royalty > 0) {
+                    deltas.entry(owner).or_default().balance += royalty as i128;
+                }
+                Some((sender.to_string(), None))
+            }
+            _ => None,
+        };
+        nft.items.insert(key, next);
+        Ok(())
+    }
+
     fn accumulate_deltas(
         &self,
         block: &Block,
         batch: &[&Block],
         deltas: &mut BTreeMap<String, WalletDelta>,
+        nft: &mut NftBatch,
     ) -> Result<()> {
         let net = self.network.pubkey_hash;
 
@@ -2523,6 +2598,13 @@ impl Storage {
                 d.nonce += 1;
                 d.public_key = Some(tx.sender_public_key.clone());
             }
+            if let Some(a) = tx.nft_asset() {
+                self.nft_batch_step(tx.id.as_deref(), tx.type_, &a, &sender, deltas, nft)?;
+            } else if let Some(a) = tx.token_asset().filter(|a| tx.type_ == crate::models::token::INIT && a.flags.unwrap_or(0) & crate::models::token::FLAG_NFT != 0) {
+                nft.last_serial.insert(a.id.clone(), 0);
+                nft.owners.insert(a.id.clone(), sender.clone());
+                nft.royalty.insert(a.id.clone(), a.royalty_bps.unwrap_or(0));
+            }
             if let Some(e) = tx.sobj_asset() {
                 let (Some(id), Some(existing)) = (tx.id.as_ref(), Some(deltas.get(&sender).map(|d| d.sobjects.clone()).unwrap_or_default())) else { continue };
                 if matches!(e.action, crate::models::sobj::ACTION_TRANSFER | crate::models::sobj::ACTION_BUY) {
@@ -2548,10 +2630,21 @@ impl Storage {
                         deltas.entry(from.clone()).or_default().balance += price;
                     }
                     rec.price = None;
-                    let token = deltas
+                    nft.owners.insert(reg_id.clone(), to.clone());
+                    let mut token = deltas
                         .get(&from)
                         .and_then(|d| d.tokens_issued.iter().rev().find(|(k, _)| *k == reg_id).map(|(_, s)| s.clone()))
                         .or_else(|| self.token_state(&reg_id).ok().flatten());
+                    if let (true, Some(st)) = (ms.token_handover_fix, token.as_mut()) {
+                        // the registry entry leaves with everything the old owner's wallet still has pending for it
+                        let d = deltas.entry(from.clone()).or_default();
+                        let change = d.token_supply.remove(&reg_id).unwrap_or(0);
+                        st.supply = u64::try_from(st.supply as i128 + change).map_err(|_| Error::Sync(format!("token {reg_id} supply out of range")))?;
+                        if let Some((_, m)) = d.token_meta.iter().rev().find(|(k, _)| *k == reg_id) {
+                            st.meta = Some(m.clone());
+                        }
+                        d.token_meta.retain(|(k, _)| *k != reg_id);
+                    }
                     {
                         // received earlier in this block and handed over again: drop the pending insert so removal wins
                         let d = deltas.entry(from.clone()).or_default();
@@ -2568,6 +2661,11 @@ impl Storage {
                     d.sobj_owner.push((reg_id.clone(), to.clone()));
                     if let Some(mut st) = token {
                         st.owner = to.clone();
+                        if ms.token_handover_fix {
+                            // handed over earlier in this batch and back again: the pending removal must not win
+                            d.tokens_removed.retain(|k| *k != reg_id);
+                            d.tokens_issued.retain(|(k, _)| *k != reg_id);
+                        }
                         d.tokens_issued.push((reg_id, st));
                     }
                     continue;
@@ -2664,7 +2762,14 @@ impl Storage {
                     _ => {
                         let amount = a.amount.unwrap_or(0) as i128;
                         *deltas.entry(sender.clone()).or_default().tokens.entry(a.id.clone()).or_default() -= amount;
-                        let owner = self.token_owner(&a.id)?.or_else(|| deltas.iter().find(|(_, d)| d.tokens_issued.iter().any(|(id, _)| *id == a.id)).map(|(o, _)| o.clone())).unwrap_or_else(|| sender.clone());
+                        let pending_owner = || deltas.iter().find(|(_, d)| d.tokens_issued.iter().any(|(id, _)| *id == a.id)).map(|(o, _)| o.clone());
+                        let owner = if ms.token_handover_fix {
+                            // the owner inside this batch wins over the stored one (the ticker may have changed hands)
+                            pending_owner().or(self.token_owner(&a.id)?)
+                        } else {
+                            self.token_owner(&a.id)?.or_else(pending_owner)
+                        }
+                        .unwrap_or_else(|| sender.clone());
                         *deltas.entry(owner).or_default().token_supply.entry(a.id.clone()).or_default() -= amount;
                     }
                 }

@@ -19,11 +19,15 @@ pub enum Role {
     Received,
 }
 
-fn receives(tx: &Transaction, addr: &str) -> bool {
+fn receives(st: &AppState, tx: &Transaction, addr: &str) -> bool {
+    // seller and royalty recipient of an NFT purchase receive STH without being named in the transaction
+    let sale = || tx.block_height.is_some_and(|h| st.storage.nft_sale_parties(tx, h).is_ok_and(|p| p.iter().any(|a| a == addr)));
     tx.recipient_id.as_deref() == Some(addr)
         || tx.asset.as_ref().and_then(|a| a.payments.as_ref()).map(|p| p.iter().any(|x| x.recipient_id == addr)).unwrap_or(false)
         || tx.token_asset().is_some_and(|a| a.recipient_id.as_deref() == Some(addr) || a.transfers.iter().flatten().any(|t| t.recipient_id == addr))
         || tx.sobj_asset().is_some_and(|e| e.recipient_id.as_deref() == Some(addr))
+        || tx.nft_asset().is_some_and(|a| a.recipient_id.as_deref() == Some(addr))
+        || sale()
 }
 
 /// Query filters that apply to a single transaction (block timestamp handled by the caller).
@@ -37,7 +41,7 @@ pub fn matches(st: &AppState, tx: &Transaction, q: &Params) -> bool {
     if q.get("senderPublicKey").map_or(false, |pk| &tx.sender_public_key != pk) {
         return false;
     }
-    if q.get("senderId").map_or(false, |s| sender_address(st, tx) != *s) || q.get("recipientId").map_or(false, |r| !receives(tx, r)) {
+    if q.get("senderId").map_or(false, |s| sender_address(st, tx) != *s) || q.get("recipientId").map_or(false, |r| !receives(st, tx, r)) {
         return false;
     }
     if q.get("blockId").map_or(false, |b| tx.block_id.as_deref() != Some(b)) {
@@ -118,7 +122,7 @@ pub fn list_transactions(st: &AppState, q: &Params, wallet: Option<&str>, role: 
         if let Some(w) = wallet {
             match role {
                 Role::Sent if sender_address(st, &tx) != w => continue,
-                Role::Received if !receives(&tx, w) => continue,
+                Role::Received if !receives(st, &tx, w) => continue,
                 _ => {}
             }
         }

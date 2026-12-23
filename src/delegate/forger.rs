@@ -4,14 +4,13 @@
 //! whether one of our delegates owns the slot; if so build, sign, apply and broadcast the block.
 //! Forks are handled by the follow loop (rollback + resync), so the forger only ever extends the tip.
 
-use super::block_builder::{forge_block_with, select_transactions};
+use super::block_builder::forge_and_apply;
 use super::round::{forging_order, round_info, slot_number, slot_start};
 use crate::crypto::{serialize_block_with_transactions, KeyPair};
 use crate::error::Result;
 use crate::mempool::Mempool;
 use crate::p2p_legacy::{LegacyPeer, PeerTable};
 use crate::storage::Storage;
-use crate::sync::{apply_blocks, ChainTip};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -468,15 +467,12 @@ impl Forger {
             }
         }
         let pool = self.mempool.all().await;
-        let txs = select_transactions(&self.storage, network, pool, next_height)?;
-        let block = forge_block_with(network, keys, pq, &tip, slot_start(slot, blocktime), txs)?;
-        let chain_tip = ChainTip { height: tip.height, id: tip.id.clone() };
-        let st = self.storage.clone();
-        let net = network.clone();
-        let b = block.clone();
-        tokio::task::spawn_blocking(move || apply_blocks(&st, &net, &[b], chain_tip, true))
-            .await
-            .map_err(|e| crate::error::Error::Sync(format!("apply task failed: {e}")))??;
+        // a transaction that is only invalid inside the block is dropped and the block rebuilt, the slot is not lost
+        let build = || forge_and_apply(&self.storage, network, keys, pq, &tip, slot_start(slot, blocktime), pool);
+        let (block, refused) = if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread { tokio::task::block_in_place(build)? } else { build()? };
+        if !refused.is_empty() {
+            self.mempool.evict(&refused).await;
+        }
         crate::intake::record(crate::intake::Source::Forged, name.clone(), block.height, block.timestamp, &block.generator_public_key, network);
         super::guard::own_forged(block.id.as_deref().unwrap_or_default());
         tracing::info!(
